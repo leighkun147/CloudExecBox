@@ -76,53 +76,94 @@ export function openGraderDb(dbPath = DEFAULT_DB_PATH) {
   return db;
 }
 
-export function seedDefaultProblem(db) {
-  const slug = "max-of-n";
-  const existing = db
-    .prepare("SELECT id FROM problems WHERE slug = ?")
-    .get(slug);
-
-  if (existing) {
-    return existing.id;
-  }
-
-  const seedTxn = db.transaction(() => {
-    const info = db
-      .prepare(
-        `INSERT INTO problems (slug, title, statement, default_timeout_ms, max_output_bytes)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(
-        slug,
-        "Maximum of N Integers",
-        "Given N (1 <= N <= 100000) followed by N integers, print the maximum value.",
-        3000,
-        1048576
-      );
-
-    const problemId = Number(info.lastInsertRowid);
-    const insertCase = db.prepare(
-      `INSERT INTO test_cases
-         (problem_id, case_order, name, stdin, expected_output, points, timeout_ms, is_hidden)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-
-    const cases = [
+const CATALOG = [
+  {
+    slug: "max-of-n",
+    title: "Maximum of N Integers",
+    statement:
+      "Given N (1 <= N <= 100000) followed by N integers, print the maximum integer.",
+    default_timeout_ms: 3000,
+    max_output_bytes: 1048576,
+    cases: [
       [1, "Small positive numbers", "5\n3 9 1 7 4\n", "9", 20, 3000, 0],
       [2, "Single element", "1\n42\n", "42", 20, 3000, 0],
       [3, "All negative numbers", "4\n-15 -3 -99 -1\n", "-1", 20, 3000, 1],
       [4, "Zeros and duplicates", "6\n0 0 8 8 2 0\n", "8", 20, 3000, 1],
       [5, "Large values near 32-bit int", "3\n1000000000 2000000000 1500000000\n", "2000000000", 20, 3000, 1],
-    ];
+    ],
+  },
+  {
+    slug: "sum-two-ints",
+    title: "Sum of Two Integers",
+    statement: "Given two integers A and B, print A + B.",
+    default_timeout_ms: 3000,
+    max_output_bytes: 1048576,
+    cases: [
+      [1, "Basic positive sum", "2 3\n", "5", 25, 3000, 0],
+      [2, "Negative and positive", "-10 4\n", "-6", 25, 3000, 1],
+      [3, "Both negative", "-7 -8\n", "-15", 25, 3000, 1],
+      [4, "Zero boundary", "0 0\n", "0", 25, 3000, 1],
+    ],
+  },
+  {
+    slug: "count-even",
+    title: "Count Even Numbers",
+    statement: "Given N followed by N integers, print how many of them are even.",
+    default_timeout_ms: 3000,
+    max_output_bytes: 1048576,
+    cases: [
+      [1, "Mixed odd and even", "5\n1 2 3 4 6\n", "3", 50, 3000, 0],
+      [2, "Negatives and zero", "4\n-2 -3 0 5\n", "2", 50, 3000, 1],
+    ],
+  },
+];
 
-    for (const row of cases) {
-      insertCase.run(problemId, ...row);
+export function seedProblems(db) {
+  const insertProblem = db.prepare(
+    `INSERT OR IGNORE INTO problems
+       (slug, title, statement, default_timeout_ms, max_output_bytes)
+     VALUES (?, ?, ?, ?, ?)`
+  );
+  const selectProblem = db.prepare("SELECT id FROM problems WHERE slug = ?");
+  const insertCase = db.prepare(
+    `INSERT OR IGNORE INTO test_cases
+       (problem_id, case_order, name, stdin, expected_output, points, timeout_ms, is_hidden)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+
+  const txn = db.transaction(() => {
+    for (const prob of CATALOG) {
+      insertProblem.run(
+        prob.slug,
+        prob.title,
+        prob.statement,
+        prob.default_timeout_ms,
+        prob.max_output_bytes
+      );
+      const row = selectProblem.get(prob.slug);
+      if (!row) continue;
+
+      for (const tc of prob.cases) {
+        insertCase.run(row.id, ...tc);
+      }
     }
-
-    return problemId;
   });
 
-  return seedTxn();
+  txn();
+  return listProblems(db);
+}
+
+export function listProblems(db) {
+  return db
+    .prepare(
+      `SELECT p.id, p.slug, p.title, p.statement, p.default_timeout_ms,
+              COUNT(tc.id) AS test_case_count
+       FROM problems p
+       LEFT JOIN test_cases tc ON tc.problem_id = p.id
+       GROUP BY p.id
+       ORDER BY p.id ASC`
+    )
+    .all();
 }
 
 export function getProblemWithCases(db, slug) {
@@ -152,6 +193,23 @@ export function createSubmission(db, { problemId, language, sourceCode }) {
   return id;
 }
 
+export function getSubmissionRecord(db, submissionId) {
+  const submission = db
+    .prepare("SELECT * FROM submissions WHERE id = ?")
+    .get(submissionId);
+  if (!submission) return null;
+
+  const cases = db
+    .prepare(
+      `SELECT * FROM submission_cases
+       WHERE submission_id = ?
+       ORDER BY case_index ASC`
+    )
+    .all(submissionId);
+
+  return { submission, cases };
+}
+//db schema
 export function saveGradingReport(db, submissionId, testCaseRows, report) {
   const saveTxn = db.transaction(() => {
     db.prepare(
@@ -190,10 +248,10 @@ export function saveGradingReport(db, submissionId, testCaseRows, report) {
     );
 
     for (const c of report.cases ?? []) {
-      const matchedDbCase = testCaseRows[c.index] ?? null;
+      const matchedDbCase = testCaseRows?.[c.index] ?? null;
       insertCaseResult.run(
         submissionId,
-        matchedDbCase ? matchedDbCase.id : null,
+        matchedDbCase?.id ?? null,
         c.index,
         c.name,
         c.verdict,

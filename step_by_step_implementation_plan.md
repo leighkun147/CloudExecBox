@@ -11,7 +11,7 @@ Each phase is structured as a vertical slice with concrete verification criteria
 **Goal:** Create a safe, isolated Linux environment on your personal PC that mirrors a real Microsoft Azure VM.
 
 ### Tasks
-1. **Provision the KVM VM** (Ubuntu 24.04 LTS Server):
+1. **Provision the KVM VM** (Ubuntu 24.04 LTS Server)(personal):
    * **vCPU:** 2–4 cores
    * **RAM:** 4 GB
    * **Disk:** 20 GB (`.qcow2`)

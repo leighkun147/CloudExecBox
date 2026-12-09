@@ -177,6 +177,17 @@ node api/server.js
 node worker/worker.js
 ~~~
 
+### Prebuilt runner images
+
+The runner images are published to GitHub Container Registry with each version release:
+
+~~~bash
+docker pull ghcr.io/leighkun147/cloudexecbox-runner-python:v1.0.1
+docker pull ghcr.io/leighkun147/cloudexecbox-runner-c:v1.0.1
+~~~
+
+Each release also updates the `latest` tag. The images run as UID `65534`, but are not a complete sandbox by themselves; use the worker's resource and isolation limits when running untrusted code.
+
 ---
 
 ## 8. Deliverables & Evaluation Sections *(To Be Completed During Phases 5–6)*

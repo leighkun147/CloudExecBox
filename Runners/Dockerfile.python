@@ -1,5 +1,7 @@
 FROM python:3.12-alpine
 
+LABEL org.opencontainers.image.source="https://github.com/leighkun147/CloudExecBox"
+
 # Create a non-privileged working directory owned by nobody (65534)
 WORKDIR /code
 RUN chown 65534:65534 /code

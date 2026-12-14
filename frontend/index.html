@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CloudExecBox — Online Code Judge</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #0f172a; color: #e2e8f0; }
+    header { padding: 14px 24px; background: #1e293b; border-bottom: 1px solid #334155; display: flex; justify-content: space-between; align-items: center; }
+    header h1 { margin: 0; font-size: 1.2rem; color: #38bdf8; }
+    .layout { display: grid; grid-template-columns: 320px 1fr; height: calc(100vh - 53px); }
+    .sidebar { border-right: 1px solid #334155; padding: 16px; overflow-y: auto; background: #111827; }
+    .search-box { width: 100%; padding: 10px 12px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; margin-bottom: 12px; }
+    .problem-item { padding: 12px; border-radius: 6px; border: 1px solid #1f2937; margin-bottom: 8px; cursor: pointer; background: #1e293b; }
+    .problem-item:hover, .problem-item.active { border-color: #38bdf8; background: #0f2942; }
+    .problem-item h3 { margin: 0 0 4px; font-size: 0.95rem; }
+    .problem-item small { color: #94a3b8; }
+    .main { padding: 20px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 16px; }
+    .card h2 { margin-top: 0; font-size: 1.15rem; }
+    pre.sample { background: #0f172a; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }
+    .toolbar { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; }
+    select, button { padding: 8px 14px; border-radius: 6px; border: 1px solid #334155; font-size: 0.9rem; }
+    select { background: #0f172a; color: #f8fafc; }
+    button { background: #0284c7; color: white; border: none; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    textarea { width: 100%; height: 240px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; resize: vertical; }
+    .badge { display: inline-block; padding: 3px 8px; border-radius: 4px; font-weight: 700; font-size: 0.8rem; }
+    .AC { background: #14532d; color: #4ade80; }
+    .WA, .CE, .RE, .TLE, .MLE { background: #7f1d1d; color: #f87171; }
+    .case-row { display: flex; justify-content: space-between; padding: 8px 10px; border-bottom: 1px solid #334155; font-size: 0.88rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>CloudExecBox</h1>
+    <span style="color:#94a3b8;font-size:0.85rem;">Sandboxed Docker Judge (C &amp; Python)</span>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <input id="searchInput" class="search-box" type="text" placeholder="Search problems..." />
+      <div id="problemList"></div>
+    </aside>
+
+    <main class="main">
+      <section class="card" id="problemDetail">
+        <h2 id="probTitle">Select a problem</h2>
+        <p id="probStatement" style="color:#cbd5e1;line-height:1.5;"></p>
+        <div id="sampleCases"></div>
+      </section>
+
+      <section class="card">
+        <div class="toolbar">
+          <label for="langSelect">Language:</label>
+          <select id="langSelect">
+            <option value="python">Python 3</option>
+            <option value="c">C (GCC -O2)</option>
+          </select>
+          <button id="submitBtn">Submit &amp; Run</button>
+        </div>
+        <textarea id="codeInput" placeholder="Paste your solution here..."></textarea>
+      </section>
+
+      <section class="card" id="resultCard" style="display:none;">
+        <div id="resultSummary"></div>
+        <div id="caseResults" style="margin-top:12px;"></div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    let allProblems = [];
+    let selectedSlug = null;
+
+    const STARTERS = {
+      python: "# Read from standard input and print the result\n",
+      c: "#include <stdio.h>\n\nint main(void) {\n    return 0;\n}\n",
+    };
+
+    async function loadProblems(query = "") {
+      const res = await fetch(`/api/problems?q=${encodeURIComponent(query)}`);
+      allProblems = await res.json();
+      renderProblemList();
+      if (!selectedSlug && allProblems.length > 0) {
+        selectProblem(allProblems[0].slug);
+      }
+    }
+
+    function renderProblemList() {
+      const list = document.getElementById("problemList");
+      list.innerHTML = allProblems.map(p => `
+        <div class="problem-item ${p.slug === selectedSlug ? "active" : ""}" onclick="selectProblem('${p.slug}')">
+          <h3>${p.title}</h3>
+          <small>${p.slug} · ${p.test_case_count} test cases</small>
+        </div>
+      `).join("");
+    }
+
+    async function selectProblem(slug) {
+      selectedSlug = slug;
+      renderProblemList();
+      const res = await fetch(`/api/problems/${encodeURIComponent(slug)}`);
+      const { problem, sampleCases } = await res.json();
+      document.getElementById("probTitle").textContent = problem.title;
+      document.getElementById("probStatement").textContent = problem.statement;
+      document.getElementById("sampleCases").innerHTML = sampleCases.map((tc, i) => `
+        <div style="margin-top:10px;">
+          <strong>Sample ${i + 1}:</strong>
+          <pre class="sample">Input:\n${tc.stdin}\nExpected Output:\n${tc.expected_output}</pre>
+        </div>
+      `).join("");
+      if (!document.getElementById("codeInput").value.trim()) {
+        document.getElementById("codeInput").value = STARTERS[document.getElementById("langSelect").value];
+      }
+    }
+
+    document.getElementById("searchInput").addEventListener("input", (e) => {
+      loadProblems(e.target.value);
+    });
+
+    document.getElementById("langSelect").addEventListener("change", (e) => {
+      document.getElementById("codeInput").value = STARTERS[e.target.value];
+    });
+
+    document.getElementById("submitBtn").addEventListener("click", async () => {
+      if (!selectedSlug) return;
+      const btn = document.getElementById("submitBtn");
+      const resultCard = document.getElementById("resultCard");
+      const summary = document.getElementById("resultSummary");
+      const casesDiv = document.getElementById("caseResults");
+
+      btn.disabled = true;
+      btn.textContent = "Running in Sandbox...";
+      resultCard.style.display = "block";
+      summary.innerHTML = "Executing inside isolated Docker container...";
+      casesDiv.innerHTML = "";
+
+      try {
+        const res = await fetch("/api/submit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            slug: selectedSlug,
+            language: document.getElementById("langSelect").value,
+            sourceCode: document.getElementById("codeInput").value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Submission failed");
+
+        summary.innerHTML = `
+          <span class="badge ${data.verdict}">${data.verdict}</span>
+          <strong style="margin-left:8px;">Score: ${data.score}/${data.maxScore}</strong>
+          <span style="color:#94a3b8;margin-left:12px;">Passed: ${data.passedCount}/${data.totalCases} · ${data.elapsedMs}ms</span>
+          ${data.compileStderr ? `<pre class="sample" style="color:#f87171;margin-top:10px;">${data.compileStderr}</pre>` : ""}
+        `;
+
+        casesDiv.innerHTML = (data.cases || []).map(c => `
+          <div class="case-row">
+            <span>Case ${c.index + 1}: ${c.name}</span>
+            <span><span class="badge ${c.verdict}">${c.verdict}</span> · ${c.pointsEarned}/${c.maxPoints} pts · ${c.elapsedMs}ms</span>
+          </div>
+        `).join("");
+      } catch (err) {
+        summary.innerHTML = `<span style="color:#f87171;">Error: ${err.message}</span>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Submit & Run";
+      }
+    });
+
+    loadProblems();
+  </script>
+</body>
+</html>

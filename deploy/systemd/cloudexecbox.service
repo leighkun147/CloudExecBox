@@ -1,0 +1,19 @@
+[Unit]
+Description=CloudExecBox Express API and web frontend
+After=network.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=azureuser
+SupplementaryGroups=docker
+WorkingDirectory=/home/azureuser/PROJ_CloudExecBox/CloudExecBox/excution_worker&deterministic_grader
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=PORT=3000
+ExecStart=/usr/bin/node server.js
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,7 @@
 
 ## 1. Current Installation Status on `vm-cloudexecbox`
 
-* **Installed & Configured via Azure Provisioning:** Base **Ubuntu Server 24.04 LTS (`x64` Gen2)** OS image, SSH public key authentication (`azureuser`), Standard Public IP (`74.248.39.174`), Virtual Network (`10.0.0.0/24`), and Network Security Group (`vm-cloudexecboxNSG` allowing inbound `TCP 22` and `TCP 80`).
+* **Installed & Configured via Azure Provisioning:** Base **Ubuntu Server 24.04 LTS (`x64` Gen2)** OS image, SSH public key authentication (`azureuser`), Standard Public IP (`74.248.39.174`), Virtual Network (`10.0.0.0/24`), and Network Security Group (`vm-cloudexecboxNSG` allowing inbound `TCP 22` and `TCP 80`). Open inbound `TCP 443` before enabling HTTPS.
 * **Not Yet Installed (Pending First SSH Bootstrap):** Unless you have already executed the SSH bootstrap script, **Docker Engine**, **Node.js v22 LTS**, **Redis (`redis:7-alpine`)**, **Nginx**, and the **CloudExecBox** repository have not yet been installed inside the guest OS.
 
 ---
@@ -22,7 +22,7 @@
 | **Private IP Address** | `10.0.0.4` |
 | **MAC Address** | `7C-ED-8D-8B-8D-23` |
 | **Network Security Group** | `vm-cloudexecboxNSG` |
-| **NSG Inbound Rules** | Priority `1000`: Allow `TCP 22` (SSH)<br>Priority `1010`: Allow `80` (HTTP for Nginx)<br>Priority `65500`: `DenyAllInBound` (`3000` Node API & `6379` Redis blocked publicly) |
+| **NSG Inbound Rules** | Priority `1000`: Allow `TCP 22` (SSH)<br>Priority `1010`: Allow `TCP 80` (HTTP / ACME challenge)<br>Required for HTTPS: allow `TCP 443` (Nginx TLS)<br>Priority `65500`: `DenyAllInBound` (Node API `3000` & Redis `6379` remain blocked publicly) |
 | **NSG Outbound Rules** | Default Azure VNet & Internet outbound allowed (container network isolated via Docker `--network none`) |
 
 ---
@@ -54,6 +54,13 @@ az vm open-port \
   --name vm-cloudexecbox \
   --port 80 \
   --priority 1010
+
+# 4. Open HTTPS for Nginx after configuring the DuckDNS hostname
+az vm open-port \
+  --resource-group rg-cloudexecbox \
+  --name vm-cloudexecbox \
+  --port 443 \
+  --priority 1020
 ```
 
 ### B. Cost Management Budget Alert (Azure ARM REST API)
@@ -118,3 +125,10 @@ To avoid consuming Azure credits after grading is complete, delete the entire Re
 ```bash
 az group delete --name rg-cloudexecbox --yes --no-wait
 ```
+
+## 6. Nginx HTTPS Deployment
+
+The Nginx reverse-proxy configuration, systemd service, and DuckDNS/Certbot
+setup steps are documented in [`deploy/nginx/README.md`](deploy/nginx/README.md).
+The Express API listens on loopback port `3000`; only Nginx ports `80` and `443`
+should be publicly reachable.

@@ -78,57 +78,90 @@ export function openGraderDb(dbPath = DEFAULT_DB_PATH) {
 
 const CATALOG = [
   {
-    slug: "max-of-n",
-    title: "Maximum of N Integers",
+    slug: "two-sum",
+    title: "1. Two Sum",
     statement:
-      "Given N (1 <= N <= 100000) followed by N integers, print the maximum integer.",
+      "Given N (2 <= N <= 50000), a target integer T, and N distinct integers on the next line, print the two 0-based indices i and j (i < j) separated by a space such that nums[i] + nums[j] == T. Exactly one valid pair exists.",
     default_timeout_ms: 3000,
     max_output_bytes: 1048576,
     cases: [
-      [1, "Small positive numbers", "5\n3 9 1 7 4\n", "9", 20, 3000, 0],
-      [2, "Single element", "1\n42\n", "42", 20, 3000, 0],
-      [3, "All negative numbers", "4\n-15 -3 -99 -1\n", "-1", 20, 3000, 1],
-      [4, "Zeros and duplicates", "6\n0 0 8 8 2 0\n", "8", 20, 3000, 1],
-      [5, "Large values near 32-bit int", "3\n1000000000 2000000000 1500000000\n", "2000000000", 20, 3000, 1],
+      [1, "Sample 1: Basic ascending", "4 9\n2 7 11 15\n", "0 1", 15, 3000, 0],
+      [2, "Sample 2: Unsorted pair", "3 6\n3 2 4\n", "1 2", 15, 3000, 0],
+      [3, "Hidden: Negative numbers", "5 -8\n-1 -2 -3 -4 -5\n", "2 4", 20, 3000, 1],
+      [4, "Hidden: Zero target with negatives", "4 0\n-10 4 10 7\n", "0 2", 25, 3000, 1],
+      [5, "Hidden: Boundary first and last", "5 100\n40 12 33 7 60\n", "0 4", 25, 3000, 1],
     ],
   },
   {
-    slug: "sum-two-ints",
-    title: "Sum of Two Integers",
-    statement: "Given two integers A and B, print A + B.",
+    slug: "valid-parentheses",
+    title: "2. Valid Parentheses",
+    statement:
+      "Given a single line containing a string S of characters '(', ')', '{', '}', '[' and ']' (1 <= |S| <= 100000), print YES if the brackets are properly nested and balanced, or NO otherwise.",
     default_timeout_ms: 3000,
     max_output_bytes: 1048576,
     cases: [
-      [1, "Basic positive sum", "2 3\n", "5", 25, 3000, 0],
-      [2, "Negative and positive", "-10 4\n", "-6", 25, 3000, 1],
-      [3, "Both negative", "-7 -8\n", "-15", 25, 3000, 1],
-      [4, "Zero boundary", "0 0\n", "0", 25, 3000, 1],
+      [1, "Sample 1: Sequential pairs", "()[]{}\n", "YES", 15, 3000, 0],
+      [2, "Sample 2: Crossed brackets", "([)]\n", "NO", 15, 3000, 0],
+      [3, "Hidden: Deeply nested valid", "{[()()]}\n", "YES", 20, 3000, 1],
+      [4, "Hidden: Unclosed opening brackets", "((({{\n", "NO", 25, 3000, 1],
+      [5, "Hidden: Leading closing bracket", "][()\n", "NO", 25, 3000, 1],
     ],
   },
   {
-    slug: "count-even",
-    title: "Count Even Numbers",
-    statement: "Given N followed by N integers, print how many of them are even.",
+    slug: "max-subarray",
+    title: "3. Maximum Subarray Sum",
+    statement:
+      "Given N (1 <= N <= 100000) followed by N integers (-10^9 <= A[i] <= 10^9), find the contiguous non-empty subarray with the largest sum and print that sum. (Use 64-bit integers in C.)",
     default_timeout_ms: 3000,
     max_output_bytes: 1048576,
     cases: [
-      [1, "Mixed odd and even", "5\n1 2 3 4 6\n", "3", 50, 3000, 0],
-      [2, "Negatives and zero", "4\n-2 -3 0 5\n", "2", 50, 3000, 1],
+      [1, "Sample 1: Classic mixed array", "9\n-2 1 -3 4 -1 2 1 -5 4\n", "6", 15, 3000, 0],
+      [2, "Sample 2: Single element", "1\n-5\n", "-5", 15, 3000, 0],
+      [3, "Hidden: All negative integers", "5\n-8 -3 -6 -2 -5\n", "-2", 20, 3000, 1],
+      [4, "Hidden: 64-bit overflow check", "3\n2000000000 2000000000 2000000000\n", "6000000000", 25, 3000, 1],
+      [5, "Hidden: Alternating spikes", "6\n5 -4 6 -3 4 -1\n", "8", 25, 3000, 1],
+    ],
+  },
+  {
+    slug: "longest-unique-substring",
+    title: "4. Longest Substring Without Repeating Characters",
+    statement:
+      "Given a single line string S of lowercase English letters (1 <= |S| <= 100000), print the length of the longest contiguous substring without duplicate characters.",
+    default_timeout_ms: 3000,
+    max_output_bytes: 1048576,
+    cases: [
+      [1, "Sample 1: Repeating cycle", "abcabcbb\n", "3", 15, 3000, 0],
+      [2, "Sample 2: Identical chars", "bbbbb\n", "1", 15, 3000, 0],
+      [3, "Hidden: Substring vs subsequence trap", "pwwkew\n", "3", 20, 3000, 1],
+      [4, "Hidden: Full 26-letter alphabet", "abcdefghijklmnopqrstuvwxyz\n", "26", 25, 3000, 1],
+      [5, "Hidden: Single character", "z\n", "1", 25, 3000, 1],
     ],
   },
 ];
 
 export function seedProblems(db) {
   const insertProblem = db.prepare(
-    `INSERT OR IGNORE INTO problems
+    `INSERT INTO problems
        (slug, title, statement, default_timeout_ms, max_output_bytes)
-     VALUES (?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(slug) DO UPDATE SET
+       title = excluded.title,
+       statement = excluded.statement,
+       default_timeout_ms = excluded.default_timeout_ms,
+       max_output_bytes = excluded.max_output_bytes`
   );
   const selectProblem = db.prepare("SELECT id FROM problems WHERE slug = ?");
   const insertCase = db.prepare(
-    `INSERT OR IGNORE INTO test_cases
+    `INSERT INTO test_cases
        (problem_id, case_order, name, stdin, expected_output, points, timeout_ms, is_hidden)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(problem_id, case_order) DO UPDATE SET
+       name = excluded.name,
+       stdin = excluded.stdin,
+       expected_output = excluded.expected_output,
+       points = excluded.points,
+       timeout_ms = excluded.timeout_ms,
+       is_hidden = excluded.is_hidden`
   );
 
   const txn = db.transaction(() => {
@@ -154,19 +187,23 @@ export function seedProblems(db) {
 }
 
 export function listProblems(db) {
+  const slugs = CATALOG.map((problem) => problem.slug);
   return db
     .prepare(
       `SELECT p.id, p.slug, p.title, p.statement, p.default_timeout_ms,
               COUNT(tc.id) AS test_case_count
        FROM problems p
        LEFT JOIN test_cases tc ON tc.problem_id = p.id
+       WHERE p.slug IN (${slugs.map(() => "?").join(", ")})
        GROUP BY p.id
        ORDER BY p.id ASC`
     )
-    .all();
+    .all(...slugs);
 }
 
 export function getProblemWithCases(db, slug) {
+  if (!CATALOG.some((problem) => problem.slug === slug)) return null;
+
   const problem = db
     .prepare("SELECT * FROM problems WHERE slug = ?")
     .get(slug);
@@ -174,7 +211,7 @@ export function getProblemWithCases(db, slug) {
 
   const testCases = db
     .prepare(
-      `SELECT id, case_order, name, stdin, expected_output, points, timeout_ms
+      `SELECT id, case_order, name, stdin, expected_output, points, timeout_ms, is_hidden
        FROM test_cases
        WHERE problem_id = ?
        ORDER BY case_order ASC`
@@ -201,15 +238,27 @@ export function getSubmissionRecord(db, submissionId) {
 
   const cases = db
     .prepare(
-      `SELECT * FROM submission_cases
-       WHERE submission_id = ?
-       ORDER BY case_index ASC`
+      `SELECT sc.*, COALESCE(tc.is_hidden, 1) AS is_hidden
+       FROM submission_cases sc
+       LEFT JOIN test_cases tc ON tc.id = sc.test_case_id
+      WHERE sc.submission_id = ?
+       ORDER BY sc.case_index ASC`
     )
     .all(submissionId);
 
   return { submission, cases };
 }
-//db schema
+
+export function markSubmissionFailed(db, submissionId, errorMessage) {
+  db.prepare(
+    `UPDATE submissions
+     SET status = 'failed',
+         error_message = ?,
+         finished_at = datetime('now')
+     WHERE id = ?`
+  ).run(errorMessage, submissionId);
+}
+
 export function saveGradingReport(db, submissionId, testCaseRows, report) {
   const saveTxn = db.transaction(() => {
     db.prepare(

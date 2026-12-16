@@ -20,3 +20,6 @@ benchmark-jobs/
 Thumbs.db
 learning_notes.md
 workflow-implementation.md
+
+# Local Azure infrastructure configuration may contain sensitive environment details
+/azure-vm-infrastructure-provisioning-specification.md

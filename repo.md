@@ -73,7 +73,6 @@ the application.
 │   ├── Dockerfile.c
 │   ├── Dockerfile.python
 │   └── note.md
-├── azure-vm-infrastructure-provisioning-specification.md
 ├── c&python-test-codes.md
 ├── deploy/
 │   ├── nginx/
@@ -476,14 +475,14 @@ installing runtime packages, building runner images, installing/starting
 systemd, using the bootstrap Nginx site for Certbot HTTP validation, switching
 to the final TLS config, and checking certificate renewal.
 
-### `azure-vm-infrastructure-provisioning-specification.md`
+### Local Azure infrastructure specification (ignored)
 
-Azure reference document covering the intended VM/network setup, Azure CLI
-provisioning commands, budget alert example, guest bootstrap commands, Redis
-container setup, and HTTPS deployment pointer. Treat its provisioning status,
-resource values, and bootstrap assumptions as time-sensitive documentation;
-verify them against the live Azure environment before relying on them. Redis
-installation in this document is not evidence that the application uses Redis.
+`azure-vm-infrastructure-provisioning-specification.md` may remain in a
+developer's local working directory, but is intentionally excluded from Git
+because environment-specific infrastructure details can be sensitive. It is
+not part of the tracked repository file tree. Do not copy its sensitive values
+into other tracked documentation. The general deployment workflow is covered
+in `deploy/nginx/README.md`.
 
 ## 9. Project documentation and repository metadata
 
@@ -530,7 +529,8 @@ disclaimers.
 
 Excludes installed Node dependencies, npm/yarn logs, SQLite database and
 journal files, local execution artifacts, common OS/editor files, and named
-local notes. In particular, `grader.db`, `grader.db-wal`, and
+local notes. It also excludes the local-only Azure infrastructure
+specification. In particular, `grader.db`, `grader.db-wal`, and
 `grader.db-shm` are runtime state rather than tracked source.
 
 ### `.github/ISSUE_TEMPLATE/bug_report.md`

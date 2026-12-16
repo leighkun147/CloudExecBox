@@ -73,46 +73,110 @@
   <script>
     let allProblems = [];
     let selectedSlug = null;
+    let problemLoadSequence = 0;
 
     const STARTERS = {
       python: "# Read from standard input and print the result\n",
       c: "#include <stdio.h>\n\nint main(void) {\n    return 0;\n}\n",
     };
 
+    async function requestJson(url, options) {
+      const response = await fetch(url, options);
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(data?.error || `Request failed (${response.status})`);
+      }
+      return data;
+    }
+
+    function createVerdictBadge(verdict) {
+      const knownVerdicts = ["AC", "WA", "CE", "RE", "TLE", "MLE"];
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      if (knownVerdicts.includes(verdict)) badge.classList.add(verdict);
+      badge.textContent = verdict || "Pending";
+      return badge;
+    }
+
     async function loadProblems(query = "") {
-      const res = await fetch(`/api/problems?q=${encodeURIComponent(query)}`);
-      allProblems = await res.json();
-      renderProblemList();
-      if (!selectedSlug && allProblems.length > 0) {
-        selectProblem(allProblems[0].slug);
+      const sequence = ++problemLoadSequence;
+      try {
+        const problems = await requestJson(`/api/problems?q=${encodeURIComponent(query)}`);
+        if (sequence !== problemLoadSequence) return;
+        allProblems = Array.isArray(problems) ? problems : [];
+        renderProblemList();
+        if (!selectedSlug && allProblems.length > 0) {
+          await selectProblem(allProblems[0].slug);
+        }
+      } catch (err) {
+        if (sequence === problemLoadSequence) {
+          document.getElementById("problemList").textContent =
+            `Unable to load problems: ${err.message}`;
+        }
       }
     }
 
     function renderProblemList() {
       const list = document.getElementById("problemList");
-      list.innerHTML = allProblems.map(p => `
-        <div class="problem-item ${p.slug === selectedSlug ? "active" : ""}" onclick="selectProblem('${p.slug}')">
-          <h3>${p.title}</h3>
-          <small>${p.slug} · ${p.test_case_count} test cases</small>
-        </div>
-      `).join("");
+      list.replaceChildren();
+      for (const problem of allProblems) {
+        const item = document.createElement("div");
+        item.className = `problem-item${problem.slug === selectedSlug ? " active" : ""}`;
+        item.tabIndex = 0;
+        item.setAttribute("role", "button");
+        item.addEventListener("click", () => selectProblem(problem.slug));
+        item.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            selectProblem(problem.slug);
+          }
+        });
+
+        const title = document.createElement("h3");
+        title.textContent = problem.title;
+        const details = document.createElement("small");
+        details.textContent = `${problem.slug} · ${problem.test_case_count} test cases`;
+        item.append(title, details);
+        list.append(item);
+      }
     }
 
     async function selectProblem(slug) {
       selectedSlug = slug;
       renderProblemList();
-      const res = await fetch(`/api/problems/${encodeURIComponent(slug)}`);
-      const { problem, sampleCases } = await res.json();
-      document.getElementById("probTitle").textContent = problem.title;
-      document.getElementById("probStatement").textContent = problem.statement;
-      document.getElementById("sampleCases").innerHTML = sampleCases.map((tc, i) => `
-        <div style="margin-top:10px;">
-          <strong>Sample ${i + 1}:</strong>
-          <pre class="sample">Input:\n${tc.stdin}\nExpected Output:\n${tc.expected_output}</pre>
-        </div>
-      `).join("");
-      if (!document.getElementById("codeInput").value.trim()) {
-        document.getElementById("codeInput").value = STARTERS[document.getElementById("langSelect").value];
+      try {
+        const { problem, sampleCases } = await requestJson(
+          `/api/problems/${encodeURIComponent(slug)}`
+        );
+        if (selectedSlug !== slug) return;
+        document.getElementById("probTitle").textContent = problem.title;
+        document.getElementById("probStatement").textContent = problem.statement;
+
+        const samples = document.getElementById("sampleCases");
+        samples.replaceChildren();
+        sampleCases.forEach((testCase, index) => {
+          const sample = document.createElement("div");
+          sample.style.marginTop = "10px";
+          const heading = document.createElement("strong");
+          heading.textContent = `Sample ${index + 1}:`;
+          const details = document.createElement("pre");
+          details.className = "sample";
+          details.textContent =
+            `Input:\n${testCase.stdin}\nExpected Output:\n${testCase.expected_output}`;
+          sample.append(heading, details);
+          samples.append(sample);
+        });
+
+        if (!document.getElementById("codeInput").value.trim()) {
+          document.getElementById("codeInput").value =
+            STARTERS[document.getElementById("langSelect").value];
+        }
+      } catch (err) {
+        if (selectedSlug === slug) {
+          document.getElementById("probTitle").textContent = "Could not load problem";
+          document.getElementById("probStatement").textContent = err.message;
+          document.getElementById("sampleCases").replaceChildren();
+        }
       }
     }
 
@@ -134,11 +198,12 @@
       btn.disabled = true;
       btn.textContent = "Running in Sandbox...";
       resultCard.style.display = "block";
-      summary.innerHTML = "Executing inside isolated Docker container...";
-      casesDiv.innerHTML = "";
+      summary.style.color = "";
+      summary.textContent = "Executing inside isolated Docker container...";
+      casesDiv.replaceChildren();
 
       try {
-        const res = await fetch("/api/submit", {
+        const { submissionId } = await requestJson("/api/submit", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -147,24 +212,48 @@
             sourceCode: document.getElementById("codeInput").value,
           }),
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Submission failed");
+        const data = await requestJson(
+          `/api/submissions/${encodeURIComponent(submissionId)}`
+        );
+        const report = data.submission;
 
-        summary.innerHTML = `
-          <span class="badge ${data.verdict}">${data.verdict}</span>
-          <strong style="margin-left:8px;">Score: ${data.score}/${data.maxScore}</strong>
-          <span style="color:#94a3b8;margin-left:12px;">Passed: ${data.passedCount}/${data.totalCases} · ${data.elapsedMs}ms</span>
-          ${data.compileStderr ? `<pre class="sample" style="color:#f87171;margin-top:10px;">${data.compileStderr}</pre>` : ""}
-        `;
+        summary.replaceChildren();
+        summary.append(createVerdictBadge(report.verdict));
+        const score = document.createElement("strong");
+        score.style.marginLeft = "8px";
+        score.textContent = `Score: ${report.score}/${report.maxScore}`;
+        const passed = document.createElement("span");
+        passed.style.cssText = "color:#94a3b8;margin-left:12px;";
+        passed.textContent =
+          `Passed: ${report.passedCount}/${report.totalCases} · ${report.elapsedMs}ms`;
+        summary.append(score, passed);
 
-        casesDiv.innerHTML = (data.cases || []).map(c => `
-          <div class="case-row">
-            <span>Case ${c.index + 1}: ${c.name}</span>
-            <span><span class="badge ${c.verdict}">${c.verdict}</span> · ${c.pointsEarned}/${c.maxPoints} pts · ${c.elapsedMs}ms</span>
-          </div>
-        `).join("");
+        if (report.compileStderr) {
+          const diagnostic = document.createElement("pre");
+          diagnostic.className = "sample";
+          diagnostic.style.cssText = "color:#f87171;margin-top:10px;";
+          diagnostic.textContent = report.compileStderr;
+          summary.append(diagnostic);
+        }
+
+        for (const testCase of data.cases || []) {
+          const row = document.createElement("div");
+          row.className = "case-row";
+          const name = document.createElement("span");
+          name.textContent = `Case ${testCase.index + 1}: ${testCase.name}`;
+          const result = document.createElement("span");
+          result.append(createVerdictBadge(testCase.verdict));
+          result.append(
+            document.createTextNode(
+              ` · ${testCase.pointsEarned}/${testCase.maxPoints} pts · ${testCase.elapsedMs}ms`
+            )
+          );
+          row.append(name, result);
+          casesDiv.append(row);
+        }
       } catch (err) {
-        summary.innerHTML = `<span style="color:#f87171;">Error: ${err.message}</span>`;
+        summary.textContent = `Error: ${err.message}`;
+        summary.style.color = "#f87171";
       } finally {
         btn.disabled = false;
         btn.textContent = "Submit & Run";

@@ -10,7 +10,7 @@ import {
   getSubmissionRecord,
   markSubmissionFailed,
 } from "./db.js";
-import { gradeSubmission } from "./grader.js";
+import { createSubmissionQueue } from "./queue.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const frontendDir = path.resolve(__dirname, "../frontend");
@@ -22,6 +22,48 @@ app.use(express.static(frontendDir));
 
 const db = openGraderDb();
 seedProblems(db);
+const submissionQueue = createSubmissionQueue();
+submissionQueue.on("error", (err) => {
+  console.error("BullMQ queue error:", err);
+});
+
+function waitForQueueReady() {
+  let timeout;
+  return Promise.race([
+    submissionQueue.waitUntilReady(),
+    new Promise((_, reject) => {
+      timeout = setTimeout(
+        () => reject(new Error("Timed out connecting to the submission queue.")),
+        3000
+      );
+    }),
+  ]).finally(() => clearTimeout(timeout));
+}
+
+app.get("/api/health", async (_req, res) => {
+  try {
+    await waitForQueueReady();
+    const counts = await submissionQueue.getJobCounts(
+      "wait",
+      "active",
+      "delayed",
+      "failed",
+      "completed"
+    );
+    const workers = await submissionQueue.getWorkers();
+    const { wait, ...remainingCounts } = counts;
+    const queue = { waiting: wait, ...remainingCounts };
+    const status = workers.length > 0 ? "ok" : "degraded";
+    res.status(workers.length > 0 ? 200 : 503).json({
+      status,
+      queue,
+      workers: workers.length,
+    });
+  } catch (err) {
+    console.error("Queue health check failed:", err);
+    res.status(503).json({ status: "error", error: "Submission queue unavailable." });
+  }
+});
 
 app.get("/api/problems", (req, res) => {
   const q = String(req.query.q || "").trim().toLowerCase();
@@ -83,32 +125,40 @@ app.post("/api/submit", async (req, res) => {
     const data = getProblemWithCases(db, slug);
     if (!data) return res.status(404).json({ error: "Problem not found" });
 
+    try {
+      await waitForQueueReady();
+    } catch (queueError) {
+      console.error("Submission queue is unavailable:", queueError);
+      return res.status(503).json({ error: "Submission queue unavailable. Please try again later." });
+    }
+
     submissionId = createSubmission(db, {
       problemId: data.problem.id,
       language,
       sourceCode,
     });
 
-    const mappedCases = data.testCases.map((tc) => ({
-      name: tc.name,
-      points: tc.points,
-      stdin: tc.stdin,
-      expectedOutput: tc.expected_output,
-      timeoutMs: tc.timeout_ms ?? data.problem.default_timeout_ms,
-    }));
+    try {
+      await submissionQueue.add(
+        "grade",
+        { submissionId, slug, language, sourceCode },
+        { jobId: submissionId }
+      );
+    } catch (queueError) {
+      try {
+        markSubmissionFailed(
+          db,
+          submissionId,
+          queueError instanceof Error ? queueError.message : "Queue submission failed"
+        );
+      } catch (dbError) {
+        console.error("Could not mark queued submission as failed:", dbError);
+      }
+      console.error("Could not enqueue submission:", queueError);
+      return res.status(503).json({ error: "Submission queue unavailable. Please try again later." });
+    }
 
-    await gradeSubmission({
-      language,
-      sourceCode,
-      testCases: mappedCases,
-      testCaseRows: data.testCases,
-      submissionId,
-      db,
-      timeoutMs: data.problem.default_timeout_ms,
-      maxOutputBytes: data.problem.max_output_bytes,
-    });
-
-    res.status(201).json({ submissionId });
+    res.status(202).json({ submissionId, status: "pending" });
   } catch (err) {
     if (submissionId) {
       try {
@@ -128,6 +178,35 @@ app.post("/api/submit", async (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || "127.0.0.1";
-app.listen(PORT, HOST, () => {
+const server = app.listen(PORT, HOST, () => {
   console.log(`CloudExecBox UI running at http://${HOST}:${PORT}`);
 });
+
+let shutdownPromise;
+function shutdown(signal) {
+  if (shutdownPromise) return shutdownPromise;
+
+  console.log(`Received ${signal}; shutting down API.`);
+  shutdownPromise = new Promise((resolve) => {
+    server.close(async (serverError) => {
+      try {
+        await submissionQueue.close();
+      } catch (queueError) {
+        console.error("Could not close submission queue:", queueError);
+        process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+
+      if (serverError) {
+        console.error("Could not close HTTP server:", serverError);
+        process.exitCode = 1;
+      }
+      resolve();
+    });
+  });
+  return shutdownPromise;
+}
+
+process.once("SIGINT", () => void shutdown("SIGINT"));
+process.once("SIGTERM", () => void shutdown("SIGTERM"));

@@ -2,15 +2,15 @@
 
 ## 1. Purpose and scope
 
-CloudExecBox is a small online judge for C and Python submissions. The current
-application serves a browser interface and Express API, stores problems and
-grading reports in SQLite, and uses Docker runner images to compile/run user
-programs with resource and network restrictions.
+CloudExecBox is a small online judge for C and Python submissions. The browser
+and Express API accept submissions, Redis/BullMQ buffers grading jobs, a
+separate worker grades them with Docker runner images, and SQLite stores
+problems, status, and results.
 
-This guide describes the files that are in the repository and, importantly,
-distinguishes the **implemented application** from architecture described as a
-goal in older planning documents. The implementation is the source of truth
-for runtime behavior.
+This guide describes the files that are in the repository and distinguishes
+the **implemented application** from architecture described as a goal in older
+planning documents. The implementation is the source of truth for runtime
+behavior.
 
 ## 2. Current implementation at a glance
 
@@ -18,45 +18,50 @@ for runtime behavior.
 Browser
   ├─ GET  /api/problems?q=...       list/filter problems
   ├─ GET  /api/problems/:slug       statement and public samples
-  ├─ POST /api/submit               create record, grade synchronously, return ID
-  └─ GET  /api/submissions/:id      read saved verdict and case results
+  ├─ POST /api/submit               persist pending job, return 202 + ID
+  └─ GET  /api/submissions/:id      poll status and read final case results
            │
            ▼
 Express (Node.js)
-  ├─ SQLite (better-sqlite3): catalog, test cases, submissions, results
-  └─ Grader
-       └─ Execution worker
-            ├─ temporary per-run directory
-            ├─ Docker C compiler image (for C)
-            └─ Docker Python or C runner image
+  ├─ SQLite: catalog, test cases, submissions, results
+  └─ BullMQ Queue ────────────────┐
+                                  ▼
+                         Redis (127.0.0.1:6379)
+                                  │
+                                  ▼
+                         BullMQ Worker (concurrency 2)
+                           └─ Grader → Docker executor
+                                ├─ temporary per-run directory
+                                ├─ Docker C compiler image (for C)
+                                └─ Docker Python or C runner image
 ```
 
 In the deployed layout, Nginx can proxy browser/API traffic to Express on
-`127.0.0.1:3000`, while systemd runs the Express process. Nginx, systemd, and
-Azure configuration files are deployment artifacts; they do not add a queue to
-the application.
+`127.0.0.1:3000`. Separate systemd units run the API and grading worker.
+Redis is bound to loopback and should not be exposed publicly.
 
 ### Important implementation facts
 
-- **Redis/BullMQ is not integrated into the current app.** Redis is mentioned in
-  the README, implementation plan, and VM bootstrap instructions, but the
-  current Node dependencies and API code do not connect to Redis or enqueue jobs.
-- **Submissions are graded synchronously.** `POST /api/submit` awaits the full
-  grading operation before responding with HTTP `201`; it is not the documented
-  asynchronous `202` flow.
-- **The frontend does not poll.** It waits for the submit request, then fetches
-  the saved submission once.
-- **SQLite is the only application database.** The default database path is
-  `excution_worker&deterministic_grader/grader.db`. The database and its WAL
-  files are runtime state and are ignored by Git.
+- **Redis/BullMQ handles job buffering.** The API enqueues `grade` jobs in the
+  `cloudexec-submissions` queue. The worker consumes them with concurrency 2 by
+  default (`WORKER_CONCURRENCY` can override it).
+- **Submission grading is asynchronous relative to HTTP.** The API records a
+  `pending` submission, enqueues the job, and returns HTTP `202`. The worker
+  changes it to `running` and stores a final `completed` or `failed` status.
+- **The frontend polls** `GET /api/submissions/:id` every 400 ms until a
+  terminal status is returned.
+- **SQLite stores application records.** The default database path is
+  `excution_worker&deterministic_grader/grader.db`; API and worker processes
+  share it. The database and its WAL files are runtime state ignored by Git.
+- **Redis stores queue state.** The application expects Redis at
+  `REDIS_HOST`/`REDIS_PORT`, defaulting to `127.0.0.1:6379`.
 - **The active API supports `AC`, `WA`, `CE`, `RE`, `TLE`, and `MLE`.** Some
   documentation also discusses `OLE`, but there is no `OLE` verdict in the
   database constraints or active grader verdict logic.
 - **The runner limits are implemented in `excution_worker.js`.** They include
   CPU, memory, process count, read-only root filesystem, a bounded `/tmp`,
-  network isolation, and captured-output byte limits. See the security notes
-  below for the difference between bounded capture and forcibly stopping a
-  program that emits too much output.
+  network isolation, and captured-output byte limits. Output truncation is not
+  currently a separate verdict.
 
 ## 3. Repository layout
 
@@ -80,18 +85,22 @@ the application.
 │   │   ├── cloudexecbox-bootstrap.conf
 │   │   └── cloudexecbox.conf
 │   └── systemd/
-│       └── cloudexecbox.service
+│       ├── cloudexec-api.service
+│       └── cloudexec-worker.service
 ├── excution_worker&deterministic_grader/
 │   ├── cli_runner.js
 │   ├── db.js
+│   ├── db.test.js
 │   ├── excution_worker.js
 │   ├── grader.js
 │   ├── outcome-codes.md
 │   ├── package-lock.json
 │   ├── package.json
 │   ├── phase2_note.md
+│   ├── queue.js
 │   ├── server.js
-│   └── testrunner.js
+│   ├── testrunner.js
+│   └── worker.js
 ├── frontend/
 │   └── index.html
 ├── repo.md
@@ -116,33 +125,31 @@ unless performing a coordinated rename.
 ### 4.1 Application startup
 
 1. `server.js` creates the Express application and configures JSON parsing with
-   a `64 KB` request-body limit.
+   a `64 KB` request-body limit. `queue.js` configures BullMQ/Redis.
 2. It serves the `frontend/` directory as static content.
 3. It opens SQLite, creates the schema if needed, and upserts the built-in
    problem/test-case catalog with `seedProblems`.
 4. It listens on `HOST` and `PORT`, defaulting to `127.0.0.1:3000`.
+5. `worker.js` independently opens/seeds the same SQLite database and creates a
+   BullMQ consumer with concurrency 2 by default.
 
 ### 4.2 Submission path
 
 1. The browser sends `slug`, `language`, and `sourceCode` to `POST /api/submit`.
 2. The API validates the types, accepted languages (`c` or `python`), and
-   non-empty source. It resolves the problem and creates a SQLite submission row
-   with status `running`.
-3. The server maps the database test cases into the grader's input format and
-   **awaits** `gradeSubmission`.
-4. The grader runs the cases sequentially. For each case, it invokes
+   non-empty source. It creates a SQLite submission row with status `pending`.
+3. The API adds a BullMQ `grade` job containing the submission ID, problem slug,
+   language, and source code. It returns HTTP `202` once enqueueing succeeds.
+   If enqueueing fails, it marks the record failed and returns HTTP `503`.
+4. The worker takes jobs from Redis, changes the SQLite status to `running`, and
+   loads the problem/test cases from the shared SQLite database.
+5. The grader runs cases sequentially. For each case it invokes
    `runSubmission`; each invocation creates a separate temporary directory.
-5. For C, the worker compiles `main.c` in a Docker compiler container, then
-   starts an execution container. For Python, it writes `main.py` and starts
-   the Python execution container.
-6. Results are saved in one SQLite transaction: the submission row is updated
-   and its case rows are replaced.
-7. The API returns HTTP `201` with `{ "submissionId": "..." }`. The UI then
-   requests `GET /api/submissions/:id` and renders the stored report.
-
-Because grading is awaited in step 3, the request remains open for the duration
-of grading. There is no durable job queue, background worker service, or
-concurrency control in the current request path.
+6. Results are saved transactionally in SQLite. BullMQ retries thrown
+   infrastructure/processing errors up to three attempts with exponential
+   backoff; after the final failure, the worker marks the submission `failed`.
+7. The browser polls `GET /api/submissions/:id` every 400 ms and renders the
+   report after status becomes `completed` or `failed`.
 
 ### 4.3 API endpoints
 
@@ -150,7 +157,8 @@ concurrency control in the current request path.
 | --- | --- |
 | `GET /api/problems?q=<text>` | Returns catalog entries; the optional query filters title or slug case-insensitively. |
 | `GET /api/problems/:slug` | Returns the problem statement and up to two non-hidden sample cases. |
-| `POST /api/submit` | Validates and grades a submission synchronously; returns its ID after grading completes. |
+| `GET /api/health` | Returns `status: ok` and Redis queue counts (`waiting`, `active`, `delayed`, `failed`, `completed`); returns 503 if queue health cannot be read. |
+| `POST /api/submit` | Validates, creates a pending record, enqueues a job, and returns HTTP 202 with its ID. |
 | `GET /api/submissions/:id` | Returns submission status/verdict/score/metrics and saved case summaries. Hidden case names are replaced with generic names. |
 
 Submission request shape:
@@ -164,8 +172,8 @@ Submission request shape:
 ```
 
 The API uses HTTP `400` for invalid payloads, `404` for unknown problems or
-submissions, `201` for a completed grading request, and `500` for grading
-failures.
+submissions, `202` after successful enqueueing, `503` when enqueueing fails,
+and `500` for other request failures.
 
 ## 5. Application code files
 
@@ -174,20 +182,24 @@ failures.
 Express HTTP entry point and frontend static-file host.
 
 - **Startup:** resolves the frontend path, creates the Express app, installs
-  JSON/static middleware, opens/seeds the database, and starts the listener.
+  JSON/static middleware, opens/seeds the database, imports the BullMQ queue,
+  and starts the listener. `SIGINT`/`SIGTERM` closes HTTP intake and the queue
+  before closing SQLite.
+- **`GET /api/health`:** reads queue counts from BullMQ and returns HTTP 503 if
+  Redis/queue inspection fails.
 - **`GET /api/problems`:** parses `q`, calls `listProblems`, and filters the
   catalog by title/slug.
 - **`GET /api/problems/:slug`:** calls `getProblemWithCases`; returns a 404 for
   an unknown slug and returns only public samples to the browser.
 - **`GET /api/submissions/:id`:** loads the submission and case rows, maps
   database field names to the API response shape, and hides private test names.
-- **`POST /api/submit`:** validates request values, looks up the problem,
-  inserts the submission, constructs grader cases, awaits grading, and returns
-  the submission ID. Its error path attempts to mark an already-created
-  submission failed, logs the underlying error, and returns a generic 500
-  response.
+- **`POST /api/submit`:** validates request values and waits up to three
+  seconds for Redis before creating a pending submission. If Redis is
+  unavailable at that point, it returns HTTP 503 without creating a row. Once
+  the row exists, it adds a `grade` job and returns HTTP 202; an enqueue error
+  attempts to mark the row failed and returns HTTP 503.
 - **Configuration:** `HOST` and `PORT` environment variables override the
-  loopback/3000 defaults.
+  loopback/3000 defaults. Redis settings are provided by `queue.js`.
 
 ### `excution_worker&deterministic_grader/db.js`
 
@@ -217,7 +229,9 @@ SQLite schema, built-in catalog, and data-access functions.
 - **`getProblemWithCases(db, slug)`:** rejects slugs outside the built-in
   catalog and returns the problem plus all ordered test cases for internal use.
 - **`createSubmission(db, ...)`:** creates a UUID and stores source/language
-  with initial status `running`.
+  with initial status `pending`.
+- **`markSubmissionRunning(db, submissionId)`:** changes a pending submission
+  to running when the worker begins processing it.
 - **`getSubmissionRecord(db, submissionId)`:** retrieves a submission and its
   ordered case rows, joining hidden/public metadata.
 - **`markSubmissionFailed(db, submissionId, errorMessage)`:** sets failed
@@ -225,6 +239,42 @@ SQLite schema, built-in catalog, and data-access functions.
 - **`saveGradingReport(db, submissionId, testCaseRows, report)`:** transactionally
   saves summary verdict/score/metrics, clears old case rows, and inserts the
   new case results.
+
+### `excution_worker&deterministic_grader/queue.js`
+
+BullMQ producer and Redis connection configuration shared by the API and worker.
+
+- **Redis connection:** reads `REDIS_HOST` and `REDIS_PORT`, defaulting to
+  `127.0.0.1:6379`; optionally reads `REDIS_PASSWORD`.
+- **`submissionQueueName`:** reads `CLOUDEXEC_QUEUE_NAME`, defaulting to
+  `cloudexec-submissions`.
+- **`createSubmissionQueue()`:** creates the API's BullMQ queue with three
+  attempts, exponential retry backoff, bounded completed-job retention, and
+  seven-day failed-job retention.
+- The API producer connection limits Redis command retries so an unavailable
+  Redis instance can return an HTTP error rather than holding request commands
+  indefinitely. The worker connection sets `maxRetriesPerRequest: null` for
+  BullMQ worker behavior.
+
+### `excution_worker&deterministic_grader/worker.js`
+
+Standalone BullMQ consumer process. Run it separately from `server.js`.
+
+- Opens and seeds the shared SQLite database so it can start independently.
+- **Job processor:** validates job payload values, resolves the problem/test
+  cases, marks the submission running, calls `gradeSubmission`, and returns a
+  compact verdict/score result to BullMQ.
+- **Concurrency:** defaults to 2; `WORKER_CONCURRENCY` can override it with a
+  positive integer.
+- **Failure handling:** BullMQ retries thrown processing errors. After the
+  configured final attempt, the worker marks the SQLite submission failed.
+  Grading verdicts such as `CE`, `WA`, `TLE`, and `MLE` are saved as completed
+  grading reports, not queue failures.
+- **Events:** logs completed/failed jobs, worker errors, and stalled-job
+  recovery.
+- **Shutdown:** on `SIGTERM`/`SIGINT`, stops taking new jobs, waits for active
+  jobs through `Worker.close()`, then closes SQLite. The systemd unit allows
+  180 seconds for graceful shutdown.
 
 ### `excution_worker&deterministic_grader/grader.js`
 
@@ -319,10 +369,18 @@ Standalone regression harness for the execution/grading layer.
 - The timeout-specific cases use shorter per-case timeouts so the TLE test
   finishes without waiting for the normal limit.
 
+### `excution_worker&deterministic_grader/db.test.js`
+
+Node's built-in test runner checks the new persisted lifecycle: submission
+creation begins in `pending`, the worker transition changes it to `running`,
+grading can save it as `completed`, and queue/worker failures can mark it
+`failed`.
+
 ### `excution_worker&deterministic_grader/package.json`
 
 Defines the Node package as ES modules and lists the runtime dependencies:
-`better-sqlite3` and `express`. It does not declare Redis/BullMQ or npm scripts.
+`better-sqlite3`, `bullmq`, `express`, and `ioredis` (the Redis client required
+by BullMQ in this setup). The `test` script runs `node --test`.
 
 ### `excution_worker&deterministic_grader/package-lock.json`
 
@@ -360,11 +418,13 @@ separate frontend build system.
 - `selectProblem(slug)`: fetches the statement and public samples, ignores
   stale selection results, updates the page, and supplies starter code when
   the editor is empty.
+- `waitForSubmission(submissionId, summary)`: polls the submission endpoint
+  every 400 ms and reports queued/running states until a terminal status arrives.
 - Search input reloads the problem list. Language changes replace the editor
   content with a minimal starter program.
-- Submit handler disables the button, posts code, waits for the response,
-  fetches the saved submission once, and displays summary and case results.
-  There is no polling loop in the current UI.
+- Submit handler disables the button, posts code, then delegates to
+  `waitForSubmission` and displays the saved summary/case results. Failed
+  submissions display the worker error.
 
 ## 7. Runner images and sandbox experiment files
 
@@ -442,13 +502,20 @@ exercise. Use the actual scripts under `test codes/` as the executable source.
 
 ## 8. Deployment and infrastructure
 
-### `deploy/systemd/cloudexecbox.service`
+### `deploy/systemd/cloudexec-api.service`
 
 Runs `node server.js` as `azureuser` from the worker directory. It waits for and
-requires Docker, binds Express to loopback port 3000 through environment
-variables, restarts on failure, and is installable/enablable as a systemd
-service. The working directory is an absolute VM path and may need adjustment
-for another installation.
+requires Docker, verifies the `cloudexec-redis` container before startup, binds
+Express to loopback port 3000, supplies Redis host/port, restarts on failure,
+and allows 30 seconds for shutdown. Its absolute working directory may need
+adjustment for another installation.
+
+### `deploy/systemd/cloudexec-worker.service`
+
+Runs `node worker.js` as `azureuser`, with Docker group access, Redis host/port,
+and worker concurrency set to 2. It waits for the API unit, verifies Redis
+before startup, restarts on failure, and permits up to 180 seconds for graceful
+worker shutdown.
 
 ### `deploy/nginx/cloudexecbox-bootstrap.conf`
 
@@ -471,9 +538,11 @@ Final Nginx configuration:
 ### `deploy/nginx/README.md`
 
 Operational guide for DNS verification, allowing HTTPS in the Azure NSG,
-installing runtime packages, building runner images, installing/starting
-systemd, using the bootstrap Nginx site for Certbot HTTP validation, switching
-to the final TLS config, and checking certificate renewal.
+installing runtime packages, building runner images, running persistent
+localhost-only Redis, installing/starting the API and worker systemd units,
+checking queue health, using the bootstrap Nginx site for Certbot HTTP
+validation, switching to the final TLS config, and checking certificate
+renewal.
 
 ### Local Azure infrastructure specification (ignored)
 
@@ -488,19 +557,17 @@ in `deploy/nginx/README.md`.
 
 ### `README.md`
 
-Project overview, design goals, architecture diagram, technology choices,
-grading/security descriptions, intended repository layout, quick-start
-directions, and planned deliverables. Some sections describe desired
-asynchronous Redis/BullMQ behavior and files that are not present in the
-repository. For the actual API and queue status, use Sections 2–4 of this guide
-and inspect the current code.
+Project overview, architecture diagram, technology choices, grading/security
+descriptions, current repository layout, local quick-start directions, and
+planned deliverables. It documents Redis/BullMQ and the split API/worker
+architecture now present in the source.
 
 ### `step_by_step_implementation_plan.md`
 
 Chronological KVM-to-Azure project plan: host setup, runner images, executor
-and grader, a proposed SQLite/Redis/BullMQ queue and API, frontend/Nginx,
-security/load tests, and Azure deployment. It is a plan, not a guarantee that
-all listed phases or files were implemented.
+and grader, SQLite/Redis/BullMQ queue and API, frontend/Nginx, security/load
+tests, and Azure deployment. It remains a plan/history document; check the
+source and deployment guide for the implemented interfaces.
 
 ### `excution_worker&deterministic_grader/phase2_note.md`
 
@@ -563,9 +630,9 @@ test_cases 1 ─── * submission_cases (optional reference)
 ### Status and verdict meanings
 
 Submission status is constrained to `pending`, `running`, `completed`, or
-`failed`. In the current API path, a newly inserted record starts as `running`;
-a persisted grading report sets it to `completed`. Infrastructure/application
-exceptions can set it to `failed`.
+`failed`. The API creates records as `pending`; the worker changes them to
+`running`; a persisted grading report sets `completed`. Queue enqueue errors
+and exhausted worker retries set `failed`.
 
 | Verdict | Meaning in the current grader |
 | --- | --- |
@@ -590,6 +657,13 @@ Run commands from the repository root unless noted:
 docker build -t runner-c:latest -f Runners/Dockerfile.c Runners
 docker build -t runner-python:latest -f Runners/Dockerfile.python Runners
 
+# Start Redis bound to localhost (use a persistent volume)
+docker volume create cloudexec-redis-data
+docker run -d --name cloudexec-redis --restart unless-stopped \
+  -p 127.0.0.1:6379:6379 -v cloudexec-redis-data:/data \
+  redis:7-alpine --appendonly yes --appendfsync everysec \
+  --maxmemory 256mb --maxmemory-policy noeviction
+
 # Install locked Node dependencies
 cd 'excution_worker&deterministic_grader'
 npm ci
@@ -597,8 +671,11 @@ npm ci
 # Run the grading regression harness (requires Docker and both runner images)
 node testrunner.js
 
-# Start the API and frontend (requires Docker and both runner images for grading)
+# Start the API in one terminal
 node server.js
+
+# Start the grading worker in a second terminal
+node worker.js
 ```
 
 The package has no npm `test` or `start` script; invoke the JavaScript entry
@@ -613,14 +690,15 @@ by `testrunner.js`.
 
 These are useful distinctions when extending or presenting the project:
 
-1. **Queue architecture is planned, not implemented.** There is no Redis
-   client, BullMQ dependency, producer, consumer, or queue configuration in the
-   runtime package.
-2. **The API is synchronous.** The README/plan describe immediate `202`
-   acceptance and later polling; the current server awaits grading and returns
-   `201`, and the frontend fetches results once after that.
-3. **No dedicated worker process exists.** The API process invokes grading
-   directly.
+1. **Redis must be running for submissions.** The API can serve database-backed
+   read routes independently, but enqueueing and `/api/health` require a
+   reachable Redis instance.
+2. **Redis durability depends on deployment configuration.** Use AOF and a
+   persistent volume; `noeviction` prevents silent eviction but a full Redis
+   instance rejects new writes.
+3. **Concurrency is per worker process.** The default worker consumes two jobs
+   at a time; launching additional worker processes increases total concurrency.
+   The setting is not a host-wide CPU/RAM reservation.
 4. **C compilation is invoked within each `runSubmission` call.** Since the
    grader calls that once per test case, a C solution is recompiled for each
    case rather than once per submission.

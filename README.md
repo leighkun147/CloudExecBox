@@ -1,6 +1,6 @@
 # CloudExecBox — Cloud-Based Online Code Execution Platform
 
-**CloudExecBox** is a cloud-based online code execution platform (mini online judge) designed to safely compile, execute, and grade untrusted source code in isolated Docker containers. It enforces strict Linux `cgroups` resource limits, asynchronous job queuing, and deterministic test-case grading without relying on AI or machine learning models.
+**CloudExecBox** is a cloud-based online code execution platform (mini online judge) designed to compile, execute, and grade C and Python submissions in isolated Docker containers. It uses Redis/BullMQ to queue submissions, SQLite to persist problems and results, and deterministic test-case grading without AI or machine learning models.
 
 ---
 
@@ -20,7 +20,7 @@ The objective of this project is to engineer a secure, scalable, and reproducibl
 
 ~~~text
 +-------------------------------------------------------+
-|   Web Browser (HTML5 / CSS3 / Vanilla JS + CodeMirror)|
+|   Web Browser (HTML5 / CSS3 / Vanilla JavaScript)    |
 +---------------------------+---------------------------+
                             |
                             | 1. POST /api/submit (202 Accepted)
@@ -59,10 +59,10 @@ The objective of this project is to engineer a secure, scalable, and reproducibl
 
 ### Request Lifecycle
 1. **Submission:** The user selects a problem, writes Python or C code in the browser editor, and clicks **Submit**.
-2. **Async Intake:** The Express API validates the payload, stores a `QUEUED` record in SQLite, pushes the job to **Redis/BullMQ**, and immediately returns `HTTP 202 Accepted` with a `submission_id`.
-3. **Polling:** The frontend polls `GET /api/submissions/:id` every `500 ms` until execution finishes.
-4. **Sandboxed Execution:** The Worker pulls the job, writes the code to a temporary job directory, and spawns an isolated Docker container for each test case (with a separate restricted compilation step for C).
-5. **Deterministic Grading:** The Worker captures `stdout`, `stderr`, exit code, and wall-clock execution time, compares outputs against expected results, calculates the score (0–100), cleans up all temporary files, and updates SQLite.
+2. **Async Intake:** The Express API validates the payload, creates a `pending` SQLite record, enqueues a `grade` job in Redis/BullMQ, and returns `HTTP 202 Accepted` with a `submissionId`.
+3. **Bounded Processing:** The separate BullMQ worker processes at most two grading jobs concurrently by default, marks each submission `running`, and invokes the grader.
+4. **Sandboxed Execution:** The worker writes source to a per-run temporary directory and starts Docker containers for compilation (C) and execution. Cases for one submission are graded sequentially.
+5. **Polling and Results:** The browser polls `GET /api/submissions/:id` every `400 ms` while the status is `pending` or `running`. The worker stores the final verdict, score, and case details in SQLite; the browser stops polling at `completed` or `failed`.
 
 ---
 
@@ -72,10 +72,11 @@ Every component is chosen for **1-to-1 parity** between the local Ubuntu KVM vir
 
 | Layer | Technology | Purpose |
 | :--- | :--- | :--- |
-| **Frontend** | HTML5, CSS3, Vanilla JS, CodeMirror (CDN) | Zero-build-bloat web editor with syntax highlighting and live verdict display. |
+| **Frontend** | HTML5, CSS3, Vanilla JavaScript | Single-file web editor with problem search, submission, polling, and verdict display. |
 | **Web Server / Proxy** | Nginx | Serves static frontend files and reverse-proxies `/api/*` requests to Node.js. |
-| **Backend API** | Node.js (v20 LTS) + Express | Handles problem listings, submission intake, and status polling. |
+| **Backend API** | Node.js + Express | Handles problem listing, submission validation/enqueue, status reads, and queue health. |
 | **Message Queue** | Redis + BullMQ | Buffers incoming execution jobs and enforces bounded worker concurrency. |
+| **Grading Worker** | Node.js + BullMQ Worker | Consumes jobs separately from HTTP intake; concurrency defaults to 2. |
 | **Database** | SQLite (`better-sqlite3`) | Lightweight, zero-daemon relational store for problems, test cases, and submission history. |
 | **Sandbox Engine** | Docker Engine + Linux `cgroups` | Isolates untrusted code execution with strict kernel-level resource caps. |
 | **Runner Images** | Custom Alpine Linux (`python:3.12-alpine`, `gcc`) | Minimal attack surface and fast container startup times. |
@@ -88,19 +89,19 @@ Every component is chosen for **1-to-1 parity** between the local Ubuntu KVM vir
 
 No AI or machine learning models are used for evaluation. Grading is 100% deterministic:
 
-* Each problem defines a set of hidden and visible `(stdin, expected_stdout)` test cases.
+* Each problem defines weighted hidden and visible `(stdin, expected_stdout)` test cases.
 * Each test case produces one of the following verdicts:
-  * `AC` (**Accepted**): Exit code `0`, within time/memory/output limits, trimmed `stdout` matches `expected_stdout`.
+  * `AC` (**Accepted**): Exit code `0` and normalized `stdout` matches `expected_stdout`.
   * `WA` (**Wrong Answer**): Exited cleanly, but `stdout` does not match `expected_stdout`.
-  * `TLE` (**Time Limit Exceeded**): Exceeded the worker-enforced wall-clock timeout and was terminated via `docker kill`.
-  * `MLE` (**Memory Limit Exceeded**): Terminated by the Linux `cgroups` OOM killer (exit code `137`).
-  * `OLE` (**Output Limit Exceeded**): Exceeded the maximum allowed `stdout` byte stream cap.
+  * `TLE` (**Time Limit Exceeded**): Exceeded the worker-enforced wall-clock timeout.
+  * `MLE` (**Memory Limit Exceeded**): Docker reported that the execution container was OOM-killed.
   * `RE` (**Runtime Error**): Non-zero exit code (e.g., segmentation fault, division by zero).
   * `CE` (**Compilation Error**): `gcc` failed to compile the C source file.
 
-The final submission score out of 100 is computed as:
+Positive test-case points are normalized to a total of 100. A passing case earns
+its normalized weight; a fully accepted submission receives exactly 100:
 
-$$\text{Score} = \left(\frac{\text{Passed Test Cases}}{\text{Total Test Cases}}\right) \times 100$$
+$$\text{Score} = \sum_{\text{accepted cases}} \frac{\text{case points}}{\text{total positive points}} \times 100$$
 
 ---
 
@@ -111,45 +112,45 @@ Untrusted code is never executed on the host OS. Every runner container is launc
 | Threat / Attack Vector | Impact Without Protection | Mitigation Implemented |
 | :--- | :--- | :--- |
 | **Infinite Loop** (`while(1){}`) | Permanently hangs a worker slot and pegs CPU. | `--cpus="0.5"` + external worker wall-clock timeout (`docker kill` $\rightarrow$ `TLE`). |
-| **Fork Bomb** (`while(1) fork();`) | Exhausts the shared host kernel's global PID table and freezes the VM. | `--pids-limit="64"` (Linux `pids` cgroup blocks process creation immediately). |
+| **Fork Bomb** (`while(1) fork();`) | Exhausts the shared host kernel's global PID table and freezes the VM. | `--pids-limit=32` (Linux `pids` cgroup blocks process creation inside each container). |
 | **Memory Bomb** (`a = [1] * 10**9`) | Triggers host OOM killer and crashes the API/Redis. | `--memory="128m" --memory-swap="128m"` (hard RAM cap, swap disabled $\rightarrow$ `MLE`). |
-| **Infinite `printf` / Disk Exhaustion** | Fills host disk via Docker JSON logs or crashes Worker RAM. | `--log-driver=none`, `--read-only`, `--tmpfs /tmp:rw,noexec,nosuid,size=16m`, and worker-side `stdout` byte cap (`64 KB` $\rightarrow$ `OLE`). |
-| **Cloud Metadata / SSRF** (`169.254.169.254`) | Steals cloud VM IAM credentials or scans internal Redis ports. | `--network none` (strips all network interfaces except loopback). |
-| **Privilege Escalation** | Escaping container permissions or modifying mounted files. | `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user 65534:65534`, read-only code bind mount (`:ro`). |
+| **Excessive Output** | Produces a large stream of output. | Worker retains at most 1 MiB per stdout/stderr stream. Excess bytes are truncated in captured output; this is not currently a separate `OLE` verdict and does not immediately terminate the container. |
+| **Cloud Metadata / SSRF** (`169.254.169.254`) | Attempts to reach host or external network services. | `--network none` removes normal container network access. |
+| **Filesystem writes** | Modifies runner files or host-mounted source. | `--read-only`, `/work` mounted read-only while executing, and a bounded `/tmp` tmpfs. |
+| **Unprivileged execution** | Limits process privileges within the runner. | Runner images set UID/GID `65534:65534`. |
+
+These are defense-in-depth measures, not a guarantee against every container
+escape. The current worker does not set every flag mentioned in the historical
+implementation plan (for example `--cap-drop=ALL` or
+`--security-opt=no-new-privileges`). C compilation also runs in a separate
+container without the execution container's complete resource-flag set.
 
 ---
 
 ## 6. Repository Structure
 
 ~~~text
-cloudexecbox/
-├── README.md                 # Project documentation & final report
-├── IMPLEMENTATION.md         # Step-by-step KVM -> Azure build guide
-├── docs/
-│   ├── architecture.png      # System architecture diagram
-│   └── screenshots/          # Azure console, security tests, and cost screenshots
-├── runners/
-│   ├── python/
-│   │   └── Dockerfile        # Minimal Python 3 runner image
-│   └── c/
-│       └── Dockerfile        # Minimal GCC C runner image
-├── api/
-│   ├── server.js             # Express REST API (submit, status, problems)
-│   ├── db.js                 # SQLite schema & seed data
-│   └── queue.js              # BullMQ producer configuration
-├── worker/
-│   ├── worker.js             # BullMQ consumer
-│   ├── executor.js           # Hardened Docker execution & timeout/OLE controller
-│   └── grader.js             # Deterministic output comparison & 0-100 scoring
+CloudExecBox/
+├── excution_worker&deterministic_grader/
+│   ├── server.js              # Express API and static frontend host
+│   ├── queue.js               # Redis/BullMQ producer configuration
+│   ├── worker.js              # Separate BullMQ grading consumer
+│   ├── db.js                  # SQLite schema, seed catalog, data access
+│   ├── grader.js              # Sequential test grading and weighted scoring
+│   ├── excution_worker.js     # Docker compile/run executor
+│   ├── cli_runner.js          # Interactive terminal grader
+│   └── testrunner.js          # AC/WA/CE/RE/TLE/MLE regression harness
 ├── frontend/
-│   ├── index.html            # Web UI layout
-│   ├── styles.css            # Styling
-│   └── app.js                # CodeMirror setup, submit & polling logic
-├── tests/
-│   └── security-tests.js     # Automated exploit test suite (fork bomb, TLE, MLE, OLE, SSRF)
+│   └── index.html             # Single-file UI, styles, submit and polling logic
+├── Runners/
+│   ├── Dockerfile.c           # Minimal non-root C/GCC image
+│   └── Dockerfile.python      # Minimal non-root Python image
 ├── deploy/
-│   └── nginx.conf            # Nginx reverse proxy configuration
-├── package.json
+│   ├── nginx/                  # Bootstrap and HTTPS reverse-proxy configs
+│   └── systemd/                # Separate API and worker services
+├── test codes/                 # Manual Docker sandbox probes
+├── README.md
+├── repo.md                     # Detailed file and function guide
 └── .gitignore
 ~~~
 
@@ -162,31 +163,41 @@ cloudexecbox/
 git clone https://github.com/leighkun147/CloudExecBox.git
 cd CloudExecBox
 
-# 2. Install Node.js dependencies
-npm install
+# 2. Build runner images
+docker build -t runner-c:latest -f Runners/Dockerfile.c Runners
+docker build -t runner-python:latest -f Runners/Dockerfile.python Runners
 
-# 3. Build the sandboxed runner images
-docker build -t cloudexec-python:latest ./runners/python
-docker build -t cloudexec-c:latest ./runners/c
+# 3. Install Node.js dependencies
+cd "excution_worker&deterministic_grader"
+npm ci
 
-# 4. Start Redis (via Docker or local systemd service)
-docker run -d --name cloudexec-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+# 4. Start Redis locally with persistence and no-eviction queue behavior
+docker volume create cloudexec-redis-data
+docker run -d --name cloudexec-redis --restart unless-stopped \
+  -p 127.0.0.1:6379:6379 \
+  -v cloudexec-redis-data:/data \
+  redis:7-alpine --appendonly yes --appendfsync everysec \
+  --maxmemory 256mb --maxmemory-policy noeviction
 
-# 5. Start the API server and Execution Worker
-node api/server.js
-node worker/worker.js
+# Terminal 1: start the API
+node server.js
+
+# Terminal 2: start the worker
+node worker.js
 ~~~
 
-### Prebuilt runner images
+The API health endpoint is `GET /api/health`; it reports Redis queue counts and
+the number of connected workers. It returns HTTP `503` with `status: degraded`
+when Redis is reachable but no worker is connected. Submissions use `pending`
+→ `running` → `completed`/`failed` status. The API defaults to
+`REDIS_HOST=127.0.0.1` and `REDIS_PORT=6379`; the queue name defaults to
+`cloudexec-submissions` and can be set with `CLOUDEXEC_QUEUE_NAME`. Worker
+concurrency defaults to 2 and can be set with `WORKER_CONCURRENCY`.
 
-The runner images are published to GitHub Container Registry with each version release:
-
-~~~bash
-docker pull ghcr.io/leighkun147/cloudexecbox-runner-python:v1.0.1
-docker pull ghcr.io/leighkun147/cloudexecbox-runner-c:v1.0.1
-~~~
-
-Each release also updates the `latest` tag. The images run as UID `65534`, but are not a complete sandbox by themselves; use the worker's resource and isolation limits when running untrusted code.
+The runner images run as UID `65534`, but are not a complete sandbox by
+themselves; use the worker's resource and isolation limits when running
+untrusted code. For Azure installation, Redis persistence, systemd setup, and
+HTTPS steps, see [`deploy/nginx/README.md`](deploy/nginx/README.md).
 
 ---
 

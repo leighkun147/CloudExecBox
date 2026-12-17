@@ -7,6 +7,7 @@ import {
   getProblemWithCases,
   createSubmission,
   getSubmissionRecord,
+  markSubmissionRunning,
 } from "./db.js";
 import { gradeSubmission } from "./grader.js";
 
@@ -80,6 +81,7 @@ async function main() {
       language,
       sourceCode,
     });
+    markSubmissionRunning(db, submissionId);
     console.log(`\nSubmitted & backed up to SQLite (id=${submissionId}). Running grader...`);
 
     const mappedCases = testCases.map((tc) => ({

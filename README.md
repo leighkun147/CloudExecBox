@@ -1,198 +1,418 @@
 # CloudExecBox — Cloud-Based Online Code Execution Platform
 
-**CloudExecBox** is a cloud-based online code execution platform (mini online judge) designed to safely compile, execute, and grade untrusted source code in isolated Docker containers. It enforces strict Linux `cgroups` resource limits, asynchronous job queuing, and deterministic test-case grading without relying on AI or machine learning models.
+**Bulut Bilişim Dönem Projesi #35**
 
----
+[![Node.js 22](https://img.shields.io/badge/Node.js-22-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Redis 7](https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white)](https://redis.io/)
+[![Docker](https://img.shields.io/badge/Docker-sandbox-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![Live site](https://img.shields.io/website?url=https%3A%2F%2Fcloudexecbox.polandcentral.cloudapp.azure.com)](https://cloudexecbox.polandcentral.cloudapp.azure.com/)
 
-## 1. Project Goal
+**Live demo:** [https://cloudexecbox.polandcentral.cloudapp.azure.com](https://cloudexecbox.polandcentral.cloudapp.azure.com/) · [HTTP fallback](http://74.248.39.174)
 
-The objective of this project is to engineer a secure, scalable, and reproducible remote code execution (RCE) system that supports multiple programming languages (starting with **Python 3** and **C**). The platform is designed to:
+**Source code:** [github.com/leighkun147/CloudExecBox](https://github.com/leighkun147/CloudExecBox)
 
-1. Accept user-submitted source code through a lightweight web interface.
-2. Decouple request intake from code execution using an asynchronous message queue so traffic spikes never crash the server.
-3. Execute untrusted code inside ephemeral, hardened Docker containers with strict CPU, memory, process, filesystem, and network isolation.
-4. Grade submissions deterministically by comparing captured `stdout` against predefined test cases and measuring execution time and resource usage to return a score out of 100.
-5. Demonstrate full parity between a local **Ubuntu KVM virtual server** (development & security testing) and a **Microsoft Azure Linux VM** (production cloud deployment).
+CloudExecBox is an online judge for C and Python 3. It queues submissions with Redis/BullMQ, grades them against deterministic test cases, and stores problems and results in SQLite. Execution takes place in short-lived Docker containers with resource and network limits.
 
----
+## English
 
-## 2. System Architecture
+### 1. Goal and problem statement
 
-~~~text
-+-------------------------------------------------------+
-|   Web Browser (HTML5 / CSS3 / Vanilla JS + CodeMirror)|
-+---------------------------+---------------------------+
-                            |
-                            | 1. POST /api/submit (202 Accepted)
-                            | 6. GET  /api/submissions/:id (Polling)
-                            v
-+-------------------------------------------------------+
-|         Nginx Reverse Proxy & Static File Server      |
-+---------------------------+---------------------------+
-                            |
-                            v
-+-------------------------------------------------------+
-|          REST API Server (Node.js + Express)          |
-+-------------+---------------------------+-------------+
-              |                           ^
-              | 2. Enqueue Job            | 5. Read Status, Score & Metrics
-              v                           |
-+---------------------------+   +---------+-------------+
-| Message Queue (Redis +    |   | SQLite Database       |
-| BullMQ)                   |   | (Problems, Test Cases,|
-+-------------+-------------+   |  Submissions)         |
-              |                 +---------^-------------+
-              | 3. Pull Job               |
-              | (Bounded Concurrency)     | 4b. Save Verdict & Metrics
-              v                           |
-+-----------------------------------------+-------------+
-|            Execution Worker Service (Node.js)         |
-+---------------------------+---------------------------+
-                            |
-                            | 4a. Spawn Ephemeral Container
-                            |     (--network none, cgroups, read-only)
-                            v
-+-------------------------------------------------------+
-|   Docker Engine (Minimal Python & C Runner Images)    |
-+-------------------------------------------------------+
-~~~
+Running user-submitted programs is risky: an infinite loop can occupy a worker, excessive allocations can exhaust memory, fork bombs can create too many processes, and network or filesystem access can expose the host. CloudExecBox demonstrates an asynchronous web-to-worker pipeline and uses Docker isolation controls to reduce these risks.
 
-### Request Lifecycle
-1. **Submission:** The user selects a problem, writes Python or C code in the browser editor, and clicks **Submit**.
-2. **Async Intake:** The Express API validates the payload, stores a `QUEUED` record in SQLite, pushes the job to **Redis/BullMQ**, and immediately returns `HTTP 202 Accepted` with a `submission_id`.
-3. **Polling:** The frontend polls `GET /api/submissions/:id` every `500 ms` until execution finishes.
-4. **Sandboxed Execution:** The Worker pulls the job, writes the code to a temporary job directory, and spawns an isolated Docker container for each test case (with a separate restricted compilation step for C).
-5. **Deterministic Grading:** The Worker captures `stdout`, `stderr`, exit code, and wall-clock execution time, compares outputs against expected results, calculates the score (0–100), cleans up all temporary files, and updates SQLite.
+The platform supports C (compiled with GCC `-O2`) and Python 3. Verdicts are deterministic: `AC`, `WA`, `CE`, `RE`, `TLE`, and `MLE`. The judge does not use AI or machine learning to evaluate submissions.
 
----
+### 2. System architecture
 
-## 3. Technology Stack
+```mermaid
+flowchart LR
+    Browser["Browser<br/>HTML, CSS, JavaScript"]
+    Nginx["Nginx<br/>TLS :443 / HTTP :80"]
+    API["Express API<br/>serves frontend + REST"]
+    SQLite[("SQLite<br/>problems, tests, submissions")]
+    Redis[("Redis 7 + BullMQ<br/>cloudexec-submissions")]
+    Worker["BullMQ worker<br/>concurrency = 2"]
+    Docker["Docker runners<br/>C / Python"]
 
-Every component is chosen for **1-to-1 parity** between the local Ubuntu KVM virtual machine and the Microsoft Azure Ubuntu VM:
+    Browser -->|"POST /api/submit"| Nginx
+    Nginx --> API
+    API -->|"create pending row / read data"| SQLite
+    API -->|"enqueue grade job; return 202"| Redis
+    Redis -->|"worker consumes job"| Worker
+    Worker -->|"load tests / save verdict"| SQLite
+    Worker -->|"compile and execute"| Docker
+    Browser -->|"poll GET /api/submissions/:id"| Nginx
+    Nginx --> API
+    API -->|"status and case results"| Browser
+```
 
-| Layer | Technology | Purpose |
-| :--- | :--- | :--- |
-| **Frontend** | HTML5, CSS3, Vanilla JS, CodeMirror (CDN) | Zero-build-bloat web editor with syntax highlighting and live verdict display. |
-| **Web Server / Proxy** | Nginx | Serves static frontend files and reverse-proxies `/api/*` requests to Node.js. |
-| **Backend API** | Node.js (v20 LTS) + Express | Handles problem listings, submission intake, and status polling. |
-| **Message Queue** | Redis + BullMQ | Buffers incoming execution jobs and enforces bounded worker concurrency. |
-| **Database** | SQLite (`better-sqlite3`) | Lightweight, zero-daemon relational store for problems, test cases, and submission history. |
-| **Sandbox Engine** | Docker Engine + Linux `cgroups` | Isolates untrusted code execution with strict kernel-level resource caps. |
-| **Runner Images** | Custom Alpine Linux (`python:3.12-alpine`, `gcc`) | Minimal attack surface and fast container startup times. |
-| **Stage 1 Host (Dev)** | Local Ubuntu 24.04 LTS KVM Virtual Machine | Hardware-virtualized sandbox for safe local development and exploit testing. |
-| **Stage 2 Host (Cloud)** | Microsoft Azure Linux VM (Ubuntu 24.04 LTS) | Cloud deployment with NSG firewall rules, budget alerts, and optional HTTPS via Cloudflare Tunnel / Certbot. |
+Nginx terminates HTTPS and reverse-proxies traffic to Express on `127.0.0.1:3000`. Express serves `frontend/index.html` and the API. Redis/BullMQ keeps execution out of the HTTP request path: the API saves a pending submission, enqueues a job, and responds with `202 Accepted`; a separate worker processes jobs with concurrency limited to two. BullMQ retries failed jobs (three attempts with exponential backoff), while Redis AOF persistence improves queue durability across a Redis restart (with `appendfsync everysec`, a sudden failure may lose the most recent second of writes).
 
----
+**Submission lifecycle**
 
-## 4. Deterministic Grading & Scoring
+1. The browser sends `POST /api/submit` with a problem slug, language, and source code.
+2. Express validates the request, saves a `pending` record in SQLite, adds the grading job to Redis, and returns a submission ID.
+3. The worker changes the record to `running`, reads the problem's tests from SQLite, and grades that submission's cases sequentially.
+4. The worker saves the final verdict, score, elapsed time, and case results in SQLite.
+5. The browser polls `GET /api/submissions/:id` every 400 ms and displays the persisted result. The public problem endpoints return sample cases only; hidden test inputs are not sent to the browser.
 
-No AI or machine learning models are used for evaluation. Grading is 100% deterministic:
+### 3. Technology and cloud infrastructure
 
-* Each problem defines a set of hidden and visible `(stdin, expected_stdout)` test cases.
-* Each test case produces one of the following verdicts:
-  * `AC` (**Accepted**): Exit code `0`, within time/memory/output limits, trimmed `stdout` matches `expected_stdout`.
-  * `WA` (**Wrong Answer**): Exited cleanly, but `stdout` does not match `expected_stdout`.
-  * `TLE` (**Time Limit Exceeded**): Exceeded the worker-enforced wall-clock timeout and was terminated via `docker kill`.
-  * `MLE` (**Memory Limit Exceeded**): Terminated by the Linux `cgroups` OOM killer (exit code `137`).
-  * `OLE` (**Output Limit Exceeded**): Exceeded the maximum allowed `stdout` byte stream cap.
-  * `RE` (**Runtime Error**): Non-zero exit code (e.g., segmentation fault, division by zero).
-  * `CE` (**Compilation Error**): `gcc` failed to compile the C source file.
+| Area | Project configuration |
+| :--- | :--- |
+| Frontend | HTML5, CSS3, vanilla JavaScript; problem selection, code editor, submit and poll UI |
+| API | Node.js 22 and Express |
+| Queue | Redis 7 and BullMQ; default queue `cloudexec-submissions` |
+| Database | SQLite via `better-sqlite3` |
+| Execution | Docker Engine; custom C/GCC and Python 3.12 Alpine runner images |
+| Reverse proxy / TLS | Nginx and Certbot/Let's Encrypt |
+| Cloud host | Azure VM `vm-cloudexecbox`, `Standard_B2als_v2`, Poland Central, Ubuntu 24.04 |
+| Public access | Azure DNS hostname `cloudexecbox.polandcentral.cloudapp.azure.com`; public IP `74.248.39.174` |
+| Services | `cloudexec-api.service`, `cloudexec-worker.service`; Redis bound to `127.0.0.1:6379` |
+| Network exposure | Public inbound ports 22 (administration), 80 (HTTP/ACME), and 443 (HTTPS); keep 3000 and 6379 private |
 
-The final submission score out of 100 is computed as:
+### 4. Deterministic grading
 
-$$\text{Score} = \left(\frac{\text{Passed Test Cases}}{\text{Total Test Cases}}\right) \times 100$$
+Each problem has visible and hidden `(stdin, expected output)` test cases with point weights. Output comparison normalizes CRLF and trims surrounding whitespace.
 
----
+| Verdict | Meaning |
+| :--- | :--- |
+| `AC` | Program exits successfully and output matches the expected result. |
+| `WA` | Program exits successfully but output does not match. |
+| `CE` | C compilation fails. |
+| `RE` | Program exits abnormally or with a non-zero status. |
+| `TLE` | Execution exceeds its wall-clock timeout. |
+| `MLE` | Docker reports that the execution container was killed for exceeding its memory limit. |
 
-## 5. Security & Sandbox Hardening
+The score is the sum of the points earned on accepted cases, normalized to 100. A fully accepted submission receives `100/100`.
 
-Untrusted code is never executed on the host OS. Every runner container is launched with defense-in-depth flags to neutralize system-level exploits:
+### 5. Sandbox controls and verification
 
-| Threat / Attack Vector | Impact Without Protection | Mitigation Implemented |
-| :--- | :--- | :--- |
-| **Infinite Loop** (`while(1){}`) | Permanently hangs a worker slot and pegs CPU. | `--cpus="0.5"` + external worker wall-clock timeout (`docker kill` $\rightarrow$ `TLE`). |
-| **Fork Bomb** (`while(1) fork();`) | Exhausts the shared host kernel's global PID table and freezes the VM. | `--pids-limit="64"` (Linux `pids` cgroup blocks process creation immediately). |
-| **Memory Bomb** (`a = [1] * 10**9`) | Triggers host OOM killer and crashes the API/Redis. | `--memory="128m" --memory-swap="128m"` (hard RAM cap, swap disabled $\rightarrow$ `MLE`). |
-| **Infinite `printf` / Disk Exhaustion** | Fills host disk via Docker JSON logs or crashes Worker RAM. | `--log-driver=none`, `--read-only`, `--tmpfs /tmp:rw,noexec,nosuid,size=16m`, and worker-side `stdout` byte cap (`64 KB` $\rightarrow$ `OLE`). |
-| **Cloud Metadata / SSRF** (`169.254.169.254`) | Steals cloud VM IAM credentials or scans internal Redis ports. | `--network none` (strips all network interfaces except loopback). |
-| **Privilege Escalation** | Escaping container permissions or modifying mounted files. | `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user 65534:65534`, read-only code bind mount (`:ro`). |
+The execution container currently uses the following controls:
 
----
+| Probe | Configured control or recorded result |
+| :--- | :--- |
+| 1. Filesystem (`test_01`) | Read-only container root and `/work:ro`; `/tmp` is a 16 MiB `tmpfs` mounted `noexec,nosuid`. The notes record writes blocked in `/work` and allowed in `/tmp`. |
+| 2. Memory (`test_02`) | `--memory=128m --memory-swap=128m`; the 256 MiB probe was OOM-killed with exit code 137. |
+| 3. Process limit (`test_03`) | `--pids-limit 32`; the probe recorded the next `fork()` failing with `EAGAIN` after the limit. |
+| 4. Network (`test_04`) | `--network none`; the connection probe to `1.1.1.1:80` failed with `Network unreachable`. |
+| 5. CPU quota (`test_05`) | `--cpus=0.5`; the lab notes record the same CPU loop taking 19.01 s at 0.5 CPU versus 4.52 s at 2 CPUs on the test host. |
+| 6. Timeout (`test_06`) | Default 3000 ms execution timeout; the worker distinguishes a timeout (`TLE`) from a Docker OOM kill (`MLE`). |
+| 7. Python runner (`test_07`) | Runner images use UID/GID `65534:65534`; the Python probe checks identity, `/tmp`, and network behavior. |
 
-## 6. Repository Structure
+These are defense-in-depth measures, not a guarantee against every container escape. Two important limitations are documented: the worker does **not** currently set `--cap-drop=ALL` or `--security-opt=no-new-privileges`, and C compilation runs in a separate Docker container without the execution container's complete resource-flag set. The compiler still runs as the non-root user configured in the image. Stronger isolation (for example, a microVM) would be appropriate for a higher-risk public service.
 
-~~~text
-cloudexecbox/
-├── README.md                 # Project documentation & final report
-├── IMPLEMENTATION.md         # Step-by-step KVM -> Azure build guide
-├── docs/
-│   ├── architecture.png      # System architecture diagram
-│   └── screenshots/          # Azure console, security tests, and cost screenshots
-├── runners/
-│   ├── python/
-│   │   └── Dockerfile        # Minimal Python 3 runner image
-│   └── c/
-│       └── Dockerfile        # Minimal GCC C runner image
-├── api/
-│   ├── server.js             # Express REST API (submit, status, problems)
-│   ├── db.js                 # SQLite schema & seed data
-│   └── queue.js              # BullMQ producer configuration
-├── worker/
-│   ├── worker.js             # BullMQ consumer
-│   ├── executor.js           # Hardened Docker execution & timeout/OLE controller
-│   └── grader.js             # Deterministic output comparison & 0-100 scoring
-├── frontend/
-│   ├── index.html            # Web UI layout
-│   ├── styles.css            # Styling
-│   └── app.js                # CodeMirror setup, submit & polling logic
-├── tests/
-│   └── security-tests.js     # Automated exploit test suite (fork bomb, TLE, MLE, OLE, SSRF)
-├── deploy/
-│   └── nginx.conf            # Nginx reverse proxy configuration
-├── package.json
-└── .gitignore
-~~~
+Separately, captured stdout and stderr are each capped at 1 MiB. Excess output is truncated; it does not currently have a separate `OLE` verdict or immediately stop the container.
 
----
+The repository includes seven manual probe files under [`test codes/`](test%20codes/) and records observed outcomes in [`Runners/note.md`](Runners/note.md). The automated grading harness covers the six verdict classes:
 
-## 7. Quick Start (Ubuntu KVM / Azure VM)
+![Automated verdict regression test output](<excution_worker&deterministic_grader/out-put_all-tests-passed.png>)
 
-~~~bash
-# 1. Clone the repository
+The image above is the regression-harness output, not a live-UI screenshot. The repository does not currently contain separate live-UI screenshots for `AC 100/100`, partial `WA`, `TLE`, and `MLE`, or Azure Portal screenshots; add those image files here after capturing them rather than presenting unverified screenshots as evidence.
+
+### 6. Setup and deployment
+
+#### Local run (Ubuntu)
+
+Prerequisites: Node.js 22, Docker Engine, and access to ports 3000 and 6379 on localhost.
+
+```bash
+# Clone the repository and build the runner images
 git clone https://github.com/leighkun147/CloudExecBox.git
 cd CloudExecBox
+docker build -t runner-c:latest -f Runners/Dockerfile.c Runners
+docker build -t runner-python:latest -f Runners/Dockerfile.python Runners
 
-# 2. Install Node.js dependencies
-npm install
+# Install application dependencies
+cd "excution_worker&deterministic_grader"
+npm ci
 
-# 3. Build the sandboxed runner images
-docker build -t cloudexec-python:latest ./runners/python
-docker build -t cloudexec-c:latest ./runners/c
+# Start Redis with persistence; keep it bound to loopback
+docker volume create cloudexec-redis-data
+docker run -d --name cloudexec-redis --restart unless-stopped \
+  -p 127.0.0.1:6379:6379 \
+  -v cloudexec-redis-data:/data \
+  redis:7-alpine --appendonly yes --appendfsync everysec \
+  --maxmemory 256mb --maxmemory-policy noeviction
 
-# 4. Start Redis (via Docker or local systemd service)
-docker run -d --name cloudexec-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+# Terminal 1
+node server.js
 
-# 5. Start the API server and Execution Worker
-node api/server.js
-node worker/worker.js
-~~~
+# Terminal 2 (same application directory)
+node worker.js
+```
 
-### Prebuilt runner images
+Check `GET http://127.0.0.1:3000/api/health`. It reports queue counts and connected workers; it returns HTTP 503 with a degraded status when no worker is connected. Run the tests from the application directory with `npm test`. The default worker concurrency is 2 (`WORKER_CONCURRENCY`); Redis defaults to `127.0.0.1:6379`.
 
-The runner images are published to GitHub Container Registry with each version release:
+#### Azure VM deployment
 
-~~~bash
-docker pull ghcr.io/leighkun147/cloudexecbox-runner-python:v1.0.1
-docker pull ghcr.io/leighkun147/cloudexecbox-runner-c:v1.0.1
-~~~
+The checked-in systemd units expect the repository at `/home/azureuser/PROJ_CloudExecBox/CloudExecBox`; adjust their `WorkingDirectory` values if using a different path. Install [Node.js 22](https://nodejs.org/en/download), Docker Engine, Nginx, and Certbot. On Ubuntu, Nginx and Certbot can be installed with `sudo apt-get update && sudo apt-get install -y nginx certbot`. For a fresh install, clone into the expected path; then build both runner images and install the application dependencies. Keep the API and Redis ports private.
 
-Each release also updates the `latest` tag. The images run as UID `65534`, but are not a complete sandbox by themselves; use the worker's resource and isolation limits when running untrusted code.
+On the VM, the following commands start Redis with AOF persistence, install the API and worker services, configure the HTTP bootstrap site, and request HTTPS. Review the existing Redis container/volume before replacing anything.
 
----
+```bash
+# Fresh install. For an existing clone, use its current path instead.
+git clone https://github.com/leighkun147/CloudExecBox.git \
+  "$HOME/PROJ_CloudExecBox/CloudExecBox"
+REPO_DIR="$HOME/PROJ_CloudExecBox/CloudExecBox"
+APP_DIR="$REPO_DIR/excution_worker&deterministic_grader"
 
-## 8. Deliverables & Evaluation Sections *(To Be Completed During Phases 5–6)*
+docker build -t runner-c:latest -f "$REPO_DIR/Runners/Dockerfile.c" \
+  "$REPO_DIR/Runners"
+docker build -t runner-python:latest \
+  -f "$REPO_DIR/Runners/Dockerfile.python" "$REPO_DIR/Runners"
+cd "$APP_DIR" && npm ci
+docker volume create cloudexec-redis-data
+docker run -d --name cloudexec-redis --restart unless-stopped \
+  -p 127.0.0.1:6379:6379 \
+  -v cloudexec-redis-data:/data \
+  redis:7-alpine --appendonly yes --appendfsync everysec \
+  --maxmemory 256mb --maxmemory-policy noeviction
 
-* **Security Test Results:** Output logs proving clean containment of infinite loops, fork bombs, memory bombs, `printf` floods, and `169.254.169.254` SSRF probes.
-* **Azure Cloud Deployment & Cost Analysis:** Azure VM specifications, NSG rules, budget alert configuration, and actual spending summary.
-* **Demo Video (8–10 min):** *(Link to be added upon completion)*
-* **AI Usage Statement:** *(To be filled out at project submission per course guidelines)*
+sudo install -m 0644 "$REPO_DIR/deploy/systemd/cloudexec-api.service" \
+  /etc/systemd/system/cloudexec-api.service
+sudo install -m 0644 "$REPO_DIR/deploy/systemd/cloudexec-worker.service" \
+  /etc/systemd/system/cloudexec-worker.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now cloudexec-api cloudexec-worker
+
+sudo mkdir -p /var/www/letsencrypt
+sudo install -m 0644 "$REPO_DIR/deploy/nginx/cloudexecbox-bootstrap.conf" \
+  /etc/nginx/sites-available/cloudexecbox
+sudo ln -sfn /etc/nginx/sites-available/cloudexecbox \
+  /etc/nginx/sites-enabled/cloudexecbox
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot certonly --webroot -w /var/www/letsencrypt \
+  -d cloudexecbox.polandcentral.cloudapp.azure.com \
+  --non-interactive --agree-tos --register-unsafely-without-email
+
+sudo install -m 0644 "$REPO_DIR/deploy/nginx/cloudexecbox.conf" \
+  /etc/nginx/sites-available/cloudexecbox
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot renew --dry-run
+```
+
+Before requesting the certificate, confirm the Azure DNS name resolves to the VM and allow inbound TCP 80 and 443 in the Azure NSG. The full deployment instructions, including service health checks and safe Redis handling, are in [`deploy/nginx/README.md`](deploy/nginx/README.md).
+
+### 7. Cost estimate
+
+An indicative [third-party price listing](https://cld2day.com/tools/azure-vm/standard_b2als_v2) reports approximately **US$0.0432 per VM compute hour** for `Standard_B2als_v2` in Poland Central. That is about **US$1.04 for 24 hours** or **US$31.54 for 730 hours** of continuous compute. This is a planning estimate, not the actual subscription bill.
+
+The estimate excludes managed disks, public IP, bandwidth/egress, taxes, discounts, and student-credit adjustments. Confirm current pricing with the [Azure Pricing Calculator](https://azure.microsoft.com/pricing/calculator/) and actual spend in Azure Cost Management. Deallocate the VM when it is not needed to avoid ongoing compute charges; storage may still incur charges.
+
+### 8. Demo and evidence
+
+- **Live application:** [cloudexecbox.polandcentral.cloudapp.azure.com](https://cloudexecbox.polandcentral.cloudapp.azure.com/)
+- **8–10 minute demo video:** Not uploaded yet; add a YouTube Unlisted or Google Drive link above.
+- **Existing repository screenshot:** The test-harness image is embedded in the sandbox section.
+- **Still to capture:** Live UI states for `AC 100/100`, partial `WA`, `TLE`, and `MLE`; Azure VM overview, NSG rules, and Cost Management summary. Do not include account IDs, keys, or other credentials in screenshots.
+
+### 9. AI usage declaration
+
+GitHub Copilot (using the OpenAI GPT-5.6 Luna model in VS Code) assisted with repetitive JavaScript boilerplate, parts of the Express/Node.js backend and Redis/BullMQ queue wiring, deployment troubleshooting, and documentation. The project author reviewed the implementation and is responsible for the final architecture and security decisions, deployment configuration, and acceptance of the verification results.
+
+### Repository map
+
+| Path | Purpose |
+| :--- | :--- |
+| [`excution_worker&deterministic_grader/server.js`](excution_worker%26deterministic_grader/server.js) | Express API and frontend static-file host |
+| [`excution_worker&deterministic_grader/queue.js`](excution_worker%26deterministic_grader/queue.js) | Redis/BullMQ queue configuration |
+| [`excution_worker&deterministic_grader/worker.js`](excution_worker%26deterministic_grader/worker.js) | Separate grading consumer |
+| [`excution_worker&deterministic_grader/db.js`](excution_worker%26deterministic_grader/db.js) | SQLite schema, problem data, and persistence |
+| [`excution_worker&deterministic_grader/grader.js`](excution_worker%26deterministic_grader/grader.js) | Test-case grading and weighted scoring |
+| [`excution_worker&deterministic_grader/excution_worker.js`](excution_worker%26deterministic_grader/excution_worker.js) | Docker compilation and execution |
+| [`frontend/index.html`](frontend/index.html) | Browser UI, submission, polling, and results |
+| [`Runners/`](Runners/) | C and Python runner Dockerfiles |
+| [`deploy/`](deploy/) | Nginx and systemd deployment files |
+| [`test codes/`](test%20codes/) | Manual sandbox probes |
+
+## Türkçe
+
+### 1. Projenin amacı ve problem tanımı
+
+Kullanıcı tarafından gönderilen programları çalıştırmak risklidir: sonsuz döngüler işçi yuvalarını meşgul edebilir, aşırı bellek tahsisi sistemi zorlayabilir, fork bomb süreç sayısını artırabilir ve ağ/dosya sistemi erişimi ana makineyi tehlikeye atabilir. CloudExecBox, asenkron bir web-işçi akışını ve bu riskleri azaltmak için Docker yalıtım kontrollerini gösterir.
+
+Platform C (GCC `-O2` ile derlenir) ve Python 3 dillerini destekler. Sonuçlar deterministiktir: `AC`, `WA`, `CE`, `RE`, `TLE` ve `MLE`. Gönderileri değerlendirmek için yapay zekâ veya makine öğrenmesi kullanılmaz.
+
+### 2. Sistem mimarisi
+
+Yukarıdaki Mermaid diyagramı tarayıcıdan Nginx'e, Express API'ye, SQLite/Redis'e, işçiye ve Docker çalıştırıcılarına kadar akışı gösterir.
+
+Nginx HTTPS bağlantısını sonlandırır ve trafiği `127.0.0.1:3000` adresindeki Express'e aktarır. Express hem `frontend/index.html` dosyasını hem de API'yi sunar. Redis/BullMQ, kod çalıştırmayı HTTP isteğinden ayırır: API gönderiyi SQLite'a `pending` olarak kaydeder, işi kuyruğa ekler ve `202 Accepted` yanıtını döndürür; ayrı işçi varsayılan olarak aynı anda en fazla iki işi işler. BullMQ başarısız işleri üstel gecikmeyle üç kez yeniden dener; Redis AOF kalıcılığı yeniden başlatmalarda kuyruk verisini korur.
+
+**Gönderi yaşam döngüsü**
+
+1. Tarayıcı `POST /api/submit` isteğiyle problem slug'ı, dili ve kaynak kodunu gönderir.
+2. Express isteği doğrular, SQLite'ta `pending` kaydı oluşturur, Redis'e işi ekler ve gönderi kimliğini döndürür.
+3. İşçi kaydı `running` durumuna geçirir, testleri SQLite'tan okur ve ilgili gönderinin testlerini sırayla çalıştırır.
+4. İşçi son sonucu, puanı, süreyi ve test ayrıntılarını SQLite'a kaydeder.
+5. Tarayıcı her 400 ms'de bir `GET /api/submissions/:id` isteğiyle sonucu sorgular. Herkese açık problem uç noktaları yalnızca örnek testleri döndürür; gizli test girdileri tarayıcıya gönderilmez.
+
+### 3. Teknoloji ve bulut altyapısı
+
+| Alan | Proje yapılandırması |
+| :--- | :--- |
+| Ön yüz | HTML5, CSS3, vanilla JavaScript; problem seçimi, kod editörü, gönderme ve sonuç sorgulama |
+| API | Node.js 22 ve Express |
+| Kuyruk | Redis 7 ve BullMQ; varsayılan kuyruk `cloudexec-submissions` |
+| Veritabanı | `better-sqlite3` ile SQLite |
+| Çalıştırma | Docker Engine; özel C/GCC ve Python 3.12 Alpine imajları |
+| Ters proxy / TLS | Nginx ve Certbot/Let's Encrypt |
+| Bulut sunucusu | Azure VM `vm-cloudexecbox`, `Standard_B2als_v2`, Poland Central, Ubuntu 24.04 |
+| Genel erişim | Azure DNS adı `cloudexecbox.polandcentral.cloudapp.azure.com`; genel IP `74.248.39.174` |
+| Servisler | `cloudexec-api.service`, `cloudexec-worker.service`; Redis yalnızca `127.0.0.1:6379` üzerinde |
+| Ağ erişimi | Dışarıya açık TCP 22 (yönetim), 80 (HTTP/ACME) ve 443 (HTTPS); 3000 ve 6379 dışarıya açılmamalıdır |
+
+### 4. Deterministik değerlendirme
+
+Her problem, puan ağırlıkları olan görünür ve gizli `(stdin, beklenen çıktı)` testlerine sahiptir. Çıktı karşılaştırmasında CRLF normalize edilir ve baştaki/sondaki boşluklar temizlenir.
+
+| Sonuç | Anlamı |
+| :--- | :--- |
+| `AC` | Program hatasız çıkar ve çıktısı beklenen sonuçla eşleşir. |
+| `WA` | Program başarıyla çalışır ancak çıktısı eşleşmez. |
+| `CE` | C kodunun derlenmesi başarısız olur. |
+| `RE` | Program anormal veya sıfır olmayan çıkış koduyla sonlanır. |
+| `TLE` | Çalıştırma duvar saati zaman aşımını aşar. |
+| `MLE` | Docker, bellek sınırını aştığı için çalıştırma konteynerinin öldürüldüğünü bildirir. |
+
+Puan, kabul edilen testlerden kazanılan puanların 100 üzerinden normalleştirilmiş toplamıdır. Tüm testleri geçen bir gönderi `100/100` alır.
+
+### 5. Sandbox kontrolleri ve doğrulama
+
+Çalıştırma konteynerinde mevcut kontroller:
+
+| Test | Yapılandırılan kontrol veya kaydedilen sonuç |
+| :--- | :--- |
+| 1. Dosya sistemi (`test_01`) | Salt okunur konteyner kökü ve `/work:ro`; `/tmp`, `noexec,nosuid` seçenekli 16 MiB `tmpfs` olarak bağlanır. Notlarda `/work` yazmalarının engellendiği, `/tmp` yazmalarının çalıştığı kaydedilmiştir. |
+| 2. Bellek (`test_02`) | `--memory=128m --memory-swap=128m`; 256 MiB testi OOM ile öldürülmüş ve 137 çıkış kodu vermiştir. |
+| 3. Süreç sınırı (`test_03`) | `--pids-limit 32`; sınırdan sonraki `fork()` çağrısı `EAGAIN` ile başarısız olmuştur. |
+| 4. Ağ (`test_04`) | `--network none`; `1.1.1.1:80` bağlantı testi `Network unreachable` ile başarısız olmuştur. |
+| 5. CPU kotası (`test_05`) | `--cpus=0.5`; laboratuvar notlarında aynı CPU döngüsünün test makinesinde 0.5 CPU ile 19.01 sn, 2 CPU ile 4.52 sn sürdüğü kaydedilmiştir. |
+| 6. Zaman aşımı (`test_06`) | Varsayılan çalıştırma zaman aşımı 3000 ms'dir; işçi zaman aşımını (`TLE`) Docker OOM öldürmesinden (`MLE`) ayırır. |
+| 7. Python runner (`test_07`) | Runner imajları UID/GID `65534:65534` kullanır; Python testi kimliği, `/tmp` ve ağ davranışını kontrol eder. |
+
+Bunlar savunma katmanlarıdır; her konteyner kaçışını önleme garantisi değildir. İki önemli sınırlama belgelenmiştir: işçi şu anda `--cap-drop=ALL` veya `--security-opt=no-new-privileges` seçeneklerini **kullanmıyor**; C derlemesi ayrı bir Docker konteynerinde, çalıştırma konteynerinin tüm kaynak sınırlamaları olmadan yapılır. Derleyici yine de imajda tanımlı ayrıcalıksız kullanıcı olarak çalışır. Daha yüksek riskli herkese açık servislerde microVM gibi daha güçlü yalıtım tercih edilmelidir.
+
+Ayrıca stdout ve stderr yakalaması ayrı ayrı 1 MiB ile sınırlıdır. Fazla çıktı kırpılır; ayrı bir `OLE` sonucu yoktur ve konteyner hemen durdurulmaz.
+
+Depoda [`test codes/`](test%20codes/) altında yedi manuel test dosyası bulunur; gözlemlenen sonuçlar [`Runners/note.md`](Runners/note.md) dosyasında kayıtlıdır. Otomatik değerlendirme testi altı sonuç sınıfını kapsar:
+
+![Otomatik sonuç regresyon testleri](<excution_worker&deterministic_grader/out-put_all-tests-passed.png>)
+
+Yukarıdaki görsel canlı arayüz ekran görüntüsü değil, regresyon testi çıktısıdır. Depoda şu anda `AC 100/100`, kısmi `WA`, `TLE` ve `MLE` durumlarını gösteren ayrı canlı arayüz görüntüleri veya Azure Portal ekran görüntüleri bulunmamaktadır. Doğrulanmamış görselleri kanıt gibi sunmak yerine, çekildikten sonra ilgili görselleri ekleyin.
+
+### 6. Kurulum ve dağıtım
+
+#### Yerel çalıştırma (Ubuntu)
+
+Gereksinimler: Node.js 22, Docker Engine ve localhost üzerindeki 3000 ile 6379 portlarına erişim.
+
+```bash
+# Depoyu klonlayın ve runner imajlarını oluşturun
+git clone https://github.com/leighkun147/CloudExecBox.git
+cd CloudExecBox
+docker build -t runner-c:latest -f Runners/Dockerfile.c Runners
+docker build -t runner-python:latest -f Runners/Dockerfile.python Runners
+
+# Uygulama bağımlılıklarını kurun
+cd "excution_worker&deterministic_grader"
+npm ci
+
+# Kalıcılık etkin, yalnızca localhost'a bağlı Redis'i başlatın
+docker volume create cloudexec-redis-data
+docker run -d --name cloudexec-redis --restart unless-stopped \
+  -p 127.0.0.1:6379:6379 \
+  -v cloudexec-redis-data:/data \
+  redis:7-alpine --appendonly yes --appendfsync everysec \
+  --maxmemory 256mb --maxmemory-policy noeviction
+
+# Terminal 1
+node server.js
+
+# Terminal 2 (aynı uygulama dizininde)
+node worker.js
+```
+
+`GET http://127.0.0.1:3000/api/health` adresini kontrol edin. Bu uç nokta kuyruk sayılarını ve bağlı işçi sayısını bildirir; bağlı işçi yoksa HTTP 503 ve `degraded` durumu döndürür. Testleri uygulama dizininden `npm test` komutuyla çalıştırın. Varsayılan işçi eşzamanlılığı 2'dir (`WORKER_CONCURRENCY`); Redis varsayılanı `127.0.0.1:6379` şeklindedir.
+
+#### Azure VM dağıtımı
+
+Depodaki systemd birimleri deponun `/home/azureuser/PROJ_CloudExecBox/CloudExecBox` yolunda olmasını bekler; farklı dizin kullanıyorsanız `WorkingDirectory` değerlerini düzenleyin. [Node.js 22](https://nodejs.org/en/download), Docker Engine, Nginx ve Certbot'u kurun. Ubuntu'da Nginx ve Certbot şu komutla kurulabilir: `sudo apt-get update && sudo apt-get install -y nginx certbot`. Yeni kurulumda depoyu beklenen yola klonlayın; ardından runner imajlarını oluşturup uygulama bağımlılıklarını yükleyin. API ve Redis portlarını dış ağa açmayın.
+
+VM üzerinde aşağıdaki komutlar AOF kalıcılı Redis'i başlatır, API/işçi servislerini yükler, HTTP başlangıç sitesini yapılandırır ve HTTPS sertifikasını alır. Mevcut Redis konteynerini veya volume'ünü değiştirmeden önce inceleyin.
+
+```bash
+# Yeni kurulum. Depo zaten klonlandıysa mevcut yolunu kullanın.
+git clone https://github.com/leighkun147/CloudExecBox.git \
+  "$HOME/PROJ_CloudExecBox/CloudExecBox"
+REPO_DIR="$HOME/PROJ_CloudExecBox/CloudExecBox"
+APP_DIR="$REPO_DIR/excution_worker&deterministic_grader"
+
+docker build -t runner-c:latest -f "$REPO_DIR/Runners/Dockerfile.c" \
+  "$REPO_DIR/Runners"
+docker build -t runner-python:latest \
+  -f "$REPO_DIR/Runners/Dockerfile.python" "$REPO_DIR/Runners"
+cd "$APP_DIR" && npm ci
+docker volume create cloudexec-redis-data
+docker run -d --name cloudexec-redis --restart unless-stopped \
+  -p 127.0.0.1:6379:6379 \
+  -v cloudexec-redis-data:/data \
+  redis:7-alpine --appendonly yes --appendfsync everysec \
+  --maxmemory 256mb --maxmemory-policy noeviction
+
+sudo install -m 0644 "$REPO_DIR/deploy/systemd/cloudexec-api.service" \
+  /etc/systemd/system/cloudexec-api.service
+sudo install -m 0644 "$REPO_DIR/deploy/systemd/cloudexec-worker.service" \
+  /etc/systemd/system/cloudexec-worker.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now cloudexec-api cloudexec-worker
+
+sudo mkdir -p /var/www/letsencrypt
+sudo install -m 0644 "$REPO_DIR/deploy/nginx/cloudexecbox-bootstrap.conf" \
+  /etc/nginx/sites-available/cloudexecbox
+sudo ln -sfn /etc/nginx/sites-available/cloudexecbox \
+  /etc/nginx/sites-enabled/cloudexecbox
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot certonly --webroot -w /var/www/letsencrypt \
+  -d cloudexecbox.polandcentral.cloudapp.azure.com \
+  --non-interactive --agree-tos --register-unsafely-without-email
+
+sudo install -m 0644 "$REPO_DIR/deploy/nginx/cloudexecbox.conf" \
+  /etc/nginx/sites-available/cloudexecbox
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot renew --dry-run
+```
+
+Sertifika almadan önce Azure DNS adının VM'e çözümlendiğini doğrulayın ve Azure NSG'de TCP 80 ile 443'e izin verin. Servis sağlık kontrolleri ve Redis verilerini güvenli şekilde ele alma adımları dahil ayrıntılı dağıtım kılavuzu: [`deploy/nginx/README.md`](deploy/nginx/README.md).
+
+### 7. Maliyet tahmini
+
+[Üçüncü taraf bir fiyat listesi](https://cld2day.com/tools/azure-vm/standard_b2als_v2), Poland Central bölgesindeki `Standard_B2als_v2` için yaklaşık **saatte 0,0432 ABD doları VM işlem ücreti** bildiriyor. Bu, **24 saat için yaklaşık 1,04 ABD doları** veya aralıksız **730 saat için yaklaşık 31,54 ABD dolarıdır**. Bu yalnızca planlama tahminidir; aboneliğin gerçek faturası değildir.
+
+Tahmine yönetilen diskler, genel IP, bant genişliği/çıkış trafiği, vergiler, indirimler ve öğrenci kredisi ayarlamaları dahil değildir. Güncel fiyat için [Azure Pricing Calculator](https://azure.microsoft.com/pricing/calculator/), gerçek harcama için Azure Cost Management kullanılmalıdır. İşlem ücretlerinden kaçınmak için VM kullanılmadığında deallocate edin; depolama ücretleri devam edebilir.
+
+### 8. Demo ve kanıtlar
+
+- **Canlı uygulama:** [cloudexecbox.polandcentral.cloudapp.azure.com](https://cloudexecbox.polandcentral.cloudapp.azure.com/)
+- **8–10 dakikalık demo videosu:** Henüz yüklenmedi; yukarıya YouTube Unlisted veya Google Drive bağlantısı ekleyin.
+- **Depodaki mevcut ekran görüntüsü:** Sandbox bölümündeki test-harness görseli.
+- **Henüz çekilmesi gerekenler:** `AC 100/100`, kısmi `WA`, `TLE` ve `MLE` canlı arayüz durumları; Azure VM genel bakışı, NSG kuralları ve Cost Management özeti. Görüntülerde hesap kimliklerini, anahtarları veya diğer kimlik bilgilerini göstermeyin.
+
+### 9. Yapay zekâ kullanım beyanı
+
+GitHub Copilot (VS Code'da OpenAI GPT-5.6 Luna modeli kullanılarak) tekrarlayan JavaScript boilerplate kodlarında, Express/Node.js arka ucunun ve Redis/BullMQ kuyruk bağlantısının bazı bölümlerinde, dağıtım sorunlarının giderilmesinde ve dokümantasyonda yardımcı oldu. Proje yazarı uygulamayı gözden geçirdi; nihai mimari ve güvenlik kararlarından, dağıtım yapılandırmasından ve doğrulama sonuçlarının kabulünden sorumludur.
+
+### Depo yapısı
+
+| Yol | Amaç |
+| :--- | :--- |
+| [`excution_worker&deterministic_grader/server.js`](excution_worker%26deterministic_grader/server.js) | Express API ve ön yüz dosya sunucusu |
+| [`excution_worker&deterministic_grader/queue.js`](excution_worker%26deterministic_grader/queue.js) | Redis/BullMQ kuyruk yapılandırması |
+| [`excution_worker&deterministic_grader/worker.js`](excution_worker%26deterministic_grader/worker.js) | Ayrı değerlendirme işçisi |
+| [`excution_worker&deterministic_grader/db.js`](excution_worker%26deterministic_grader/db.js) | SQLite şeması, problem verileri ve kalıcılık |
+| [`excution_worker&deterministic_grader/grader.js`](excution_worker%26deterministic_grader/grader.js) | Test değerlendirme ve ağırlıklı puanlama |
+| [`excution_worker&deterministic_grader/excution_worker.js`](excution_worker%26deterministic_grader/excution_worker.js) | Docker derleme ve çalıştırma |
+| [`frontend/index.html`](frontend/index.html) | Tarayıcı arayüzü, gönderim, sorgulama ve sonuçlar |
+| [`Runners/`](Runners/) | C ve Python runner Dockerfile'ları |
+| [`deploy/`](deploy/) | Nginx ve systemd dağıtım dosyaları |
+| [`test codes/`](test%20codes/) | Manuel sandbox testleri |

@@ -1,0 +1,23 @@
+[Unit]
+Description=CloudExecBox BullMQ grading worker
+After=network-online.target docker.service cloudexec-api.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=azureuser
+SupplementaryGroups=docker
+WorkingDirectory=/home/azureuser/PROJ_CloudExecBox/CloudExecBox/excution_worker&deterministic_grader
+Environment=NODE_ENV=production
+Environment=REDIS_HOST=127.0.0.1
+Environment=REDIS_PORT=6379
+Environment=WORKER_CONCURRENCY=2
+ExecStartPre=/usr/bin/docker exec cloudexec-redis redis-cli ping
+ExecStart=/usr/bin/node worker.js
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target

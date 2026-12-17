@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_DB_PATH = path.join(__dirname, "grader.db");
+const DEFAULT_DB_PATH = process.env.DB_PATH || path.join(__dirname, "grader.db");
 
 export function openGraderDb(dbPath = DEFAULT_DB_PATH) {
   const db = new Database(dbPath);
@@ -225,7 +225,7 @@ export function createSubmission(db, { problemId, language, sourceCode }) {
   const id = crypto.randomUUID();
   db.prepare(
     `INSERT INTO submissions (id, problem_id, language, source_code, status)
-     VALUES (?, ?, ?, ?, 'running')`
+     VALUES (?, ?, ?, ?, 'pending')`
   ).run(id, problemId, language, sourceCode);
   return id;
 }
@@ -247,6 +247,16 @@ export function getSubmissionRecord(db, submissionId) {
     .all(submissionId);
 
   return { submission, cases };
+}
+
+export function markSubmissionRunning(db, submissionId) {
+  db.prepare(
+    `UPDATE submissions
+     SET status = 'running',
+         error_message = NULL,
+         finished_at = NULL
+     WHERE id = ? AND status = 'pending'`
+  ).run(submissionId);
 }
 
 export function markSubmissionFailed(db, submissionId, errorMessage) {

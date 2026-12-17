@@ -79,6 +79,7 @@
       python: "# Read from standard input and print the result\n",
       c: "#include <stdio.h>\n\nint main(void) {\n    return 0;\n}\n",
     };
+    const POLL_INTERVAL_MS = 400;
 
     async function requestJson(url, options) {
       const response = await fetch(url, options);
@@ -188,6 +189,22 @@
       document.getElementById("codeInput").value = STARTERS[e.target.value];
     });
 
+    async function waitForSubmission(submissionId, summary) {
+      while (true) {
+        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+        const data = await requestJson(
+          `/api/submissions/${encodeURIComponent(submissionId)}`
+        );
+        const status = data.submission.status;
+        if (status === "completed" || status === "failed") return data;
+
+        summary.textContent =
+          status === "running"
+            ? "Grading in an isolated Docker container..."
+            : `Queued for grading (${submissionId})...`;
+      }
+    }
+
     document.getElementById("submitBtn").addEventListener("click", async () => {
       if (!selectedSlug) return;
       const btn = document.getElementById("submitBtn");
@@ -196,10 +213,10 @@
       const casesDiv = document.getElementById("caseResults");
 
       btn.disabled = true;
-      btn.textContent = "Running in Sandbox...";
+      btn.textContent = "Queued...";
       resultCard.style.display = "block";
       summary.style.color = "";
-      summary.textContent = "Executing inside isolated Docker container...";
+      summary.textContent = "Submitting to the grading queue...";
       casesDiv.replaceChildren();
 
       try {
@@ -212,28 +229,32 @@
             sourceCode: document.getElementById("codeInput").value,
           }),
         });
-        const data = await requestJson(
-          `/api/submissions/${encodeURIComponent(submissionId)}`
-        );
+        summary.textContent = `Queued for grading (${submissionId})...`;
+        const data = await waitForSubmission(submissionId, summary);
         const report = data.submission;
 
         summary.replaceChildren();
-        summary.append(createVerdictBadge(report.verdict));
-        const score = document.createElement("strong");
-        score.style.marginLeft = "8px";
-        score.textContent = `Score: ${report.score}/${report.maxScore}`;
-        const passed = document.createElement("span");
-        passed.style.cssText = "color:#94a3b8;margin-left:12px;";
-        passed.textContent =
-          `Passed: ${report.passedCount}/${report.totalCases} · ${report.elapsedMs}ms`;
-        summary.append(score, passed);
+        if (report.status === "failed") {
+          summary.style.color = "#f87171";
+          summary.textContent = `Grading failed: ${report.error || "The worker could not grade this submission."}`;
+        } else {
+          summary.append(createVerdictBadge(report.verdict));
+          const score = document.createElement("strong");
+          score.style.marginLeft = "8px";
+          score.textContent = `Score: ${report.score}/${report.maxScore}`;
+          const passed = document.createElement("span");
+          passed.style.cssText = "color:#94a3b8;margin-left:12px;";
+          passed.textContent =
+            `Passed: ${report.passedCount}/${report.totalCases} · ${report.elapsedMs}ms`;
+          summary.append(score, passed);
 
-        if (report.compileStderr) {
-          const diagnostic = document.createElement("pre");
-          diagnostic.className = "sample";
-          diagnostic.style.cssText = "color:#f87171;margin-top:10px;";
-          diagnostic.textContent = report.compileStderr;
-          summary.append(diagnostic);
+          if (report.compileStderr) {
+            const diagnostic = document.createElement("pre");
+            diagnostic.className = "sample";
+            diagnostic.style.cssText = "color:#f87171;margin-top:10px;";
+            diagnostic.textContent = report.compileStderr;
+            summary.append(diagnostic);
+          }
         }
 
         for (const testCase of data.cases || []) {
